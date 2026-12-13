@@ -54,10 +54,33 @@ if (process.env.TRUST_PROXY && process.env.TRUST_PROXY !== 'false') {
 
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(morgan('dev'));
-app.use(cors({
-  origin: (origin, callback) => callback(null, true),
-  credentials: true,
-}));
+// Cross-origin access: only this server itself, the cumu app (Capacitor WebView)
+// and origins listed in CUMU_ALLOWED_ORIGINS (comma-separated) may call it with
+// the user's session. Requests without an Origin header (apps, curl) stay allowed.
+const ALLOWED_ORIGINS = new Set([
+  'http://localhost', 'https://localhost', 'capacitor://localhost',
+  ...(process.env.CUMU_ALLOWED_ORIGINS || '').split(',').map(o => o.trim().replace(/\/+$/, '')).filter(Boolean),
+]);
+
+function isAllowedOrigin(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  if (ALLOWED_ORIGINS.has(origin)) return true;
+  let host;
+  try { host = new URL(origin).host; } catch { return false; }
+  if (host && host === req.headers.host) return true;
+  const fwd = app.get('trust proxy') && req.headers['x-forwarded-host'];
+  return !!fwd && host === String(fwd).split(',')[0].trim();
+}
+
+app.use(cors((req, callback) => callback(null, { origin: isAllowedOrigin(req), credentials: true })));
+
+// A foreign site must not act with the user's session cookie, not even with
+// requests the browser sends without asking (forms, simple uploads).
+app.use((req, res, next) => {
+  if (!isAllowedOrigin(req)) delete req.headers.cookie;
+  next();
+});
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
