@@ -12,7 +12,7 @@ const { v4: uuidv4 } = require('uuid');
 const { getDB, getConfig, getOrCreateArtist } = require('../db');
 const { cleanupOrphanedAlbums, resolveEditedSongAlbum } = require('../services/albums');
 const { resolveSongAlias } = require('../services/dedupe');
-const { requireAuth } = require('../middleware/auth');
+const { requireAuth, requireAdmin } = require('../middleware/auth');
 const { fetchPodcastSearchResults } = require('./podcasts');
 const { searchLibrary, prepareQuery, scoreText } = require('../services/search');
 const audiobooks = require('../services/audiobooks');
@@ -1004,6 +1004,6 @@ router.delete('/audiobooks/:id/progress', requireAuth, (req, res) => {
 
 // ── Upload Endpoint ─────────────────────────────────────────────────────────
 const adminRoutes = require('./admin');
-router.post('/upload', requireAuth, adminRoutes.handleUpload, adminRoutes.processUpload);
+router.post('/upload', requireAdmin, adminRoutes.handleUpload, adminRoutes.processUpload);
 
 module.exports = router;
