@@ -132,7 +132,8 @@ fun ArtistScreen(id: String) {
 @Composable
 private fun ArtistHeader(artist: Artist, songs: List<Song>, modifier: Modifier) {
     val app = CumuApplication.instance
-    val picture = artist.image ?: artist.albums.firstNotNullOfOrNull { it.cover } ?: songs.firstNotNullOfOrNull { it.cover }
+    // fanart.tv banner, else the artist picture, else album art
+    val picture = artist.banner ?: artist.image ?: artist.albums.firstNotNullOfOrNull { it.cover } ?: songs.firstNotNullOfOrNull { it.cover }
     val url = app.api.coverUrl(picture)
     val gradients = LocalAccents.current.gradients
     val (c1, c2) = gradients[Math.floorMod(artist.name.hashCode(), gradients.size)]

@@ -49,6 +49,7 @@ curl -fsSL https://raw.githubusercontent.com/Wolfiku/cumu/main/scripts/install.s
 [+] Multi-Format Audio           — MP3, FLAC, M4A, AAC, WAV, OGG, OPUS, ALAC support
 [+] Embedded Artwork Extraction  — auto-extracts ID3 album covers or upload custom JPG/PNG
 [+] Automatic Album Covers       — missing covers from MusicBrainz / Cover Art Archive, stored once in their own folder
+[+] Artist Pictures (fanart.tv)  — artist picture and banner with your own fanart.tv API key (admin → AI & Metadaten), cached on the server
 [+] Audio Seeking & Range Stream — HTTP Range requests for instant scrubbing
 [+] Playlists & Library          — manage playlists, favorite songs, albums, and artists
 [+] Shared Playlists            — private, public (whole server) or shared by invitation, collaborative editing

@@ -474,6 +474,8 @@ class PlayerConnection(private val app: CumuApplication) {
         if (!app.playback.state.value.autoplay || app.api.offline.value) return
         val cur = c.currentMediaItem?.let(::songOf) ?: return
         if (cur.isAudiobook || c.repeatMode != Player.REPEAT_MODE_OFF) return
+        // Shuffle stays within the queue (endless rounds): never foreign songs
+        if (c.shuffleModeEnabled) return
         if (c.nextMediaItemIndex != androidx.media3.common.C.INDEX_UNSET) return
         if (!ended && (c.duration <= 0 || c.duration - c.currentPosition > 30_000)) return
         if (autoplayFor == cur.id && !ended) return

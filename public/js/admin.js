@@ -21,7 +21,7 @@ const CumuAdmin = (function() {
           <button class="font-body-lg text-body-lg pb-sm text-text-muted hover:text-on-surface transition-colors whitespace-nowrap" data-tab="users" onclick="CumuAdmin.switchTab('users')">Users</button>
           <button class="font-body-lg text-body-lg pb-sm text-text-muted hover:text-on-surface transition-colors whitespace-nowrap" data-tab="oauth" onclick="CumuAdmin.switchTab('oauth')">OAuth Clients</button>
           <button class="font-body-lg text-body-lg pb-sm text-text-muted hover:text-on-surface transition-colors whitespace-nowrap" data-tab="podcasts" onclick="CumuAdmin.switchTab('podcasts')">Podcasts</button>
-          <button class="font-body-lg text-body-lg pb-sm text-text-muted hover:text-on-surface transition-colors whitespace-nowrap" data-tab="agents" onclick="CumuAdmin.switchTab('agents')">AI Agents</button>
+          <button class="font-body-lg text-body-lg pb-sm text-text-muted hover:text-on-surface transition-colors whitespace-nowrap" data-tab="agents" onclick="CumuAdmin.switchTab('agents')">AI &amp; Metadaten</button>
           <button class="font-body-lg text-body-lg pb-sm text-text-muted hover:text-on-surface transition-colors whitespace-nowrap" data-tab="stats" onclick="CumuAdmin.switchTab('stats')">Server Config & Stats</button>
           <button class="font-body-lg text-body-lg pb-sm text-text-muted hover:text-on-surface transition-colors whitespace-nowrap" data-tab="logs" onclick="CumuAdmin.switchTab('logs')">Logs</button>
         </nav>
@@ -1043,6 +1043,31 @@ const CumuAdmin = (function() {
           <div id="triggerStatusMsg" class="font-body-sm text-body-sm text-text-muted"></div>
         </div>
       </section>
+
+      <!-- Card 3: Artist pictures (fanart.tv) -->
+      <section class="flex flex-col gap-md border border-border-subtle rounded-xl p-lg bg-surface-bright/40 mt-xl">
+        <h3 class="font-title-sm text-title-sm text-on-surface font-bold">Künstlerbilder (fanart.tv)</h3>
+        <p class="font-body-sm text-body-sm text-text-muted">Künstlerbild und Banner für die Künstlerseiten in Web und App. cumu lädt jedes Bild einmal von fanart.tv, speichert es im Cover-Ordner und liefert es selbst aus: die Apps fragen fanart.tv nie direkt, der Key bleibt auf dem Server.</p>
+
+        <div class="flex justify-between items-center p-md rounded-lg hover:bg-surface-bright transition-colors flex-wrap gap-md">
+          <div class="flex flex-col gap-xs">
+            <span class="font-body-lg text-body-lg text-on-surface font-semibold">fanart.tv API-Key <span class="text-primary text-body-sm">(empfohlen)</span></span>
+            <span class="font-body-sm text-body-sm text-text-muted">Deinen persönlichen Key bekommst du kostenlos mit einem Konto auf fanart.tv (Profil → API).</span>
+          </div>
+          <div class="flex items-center gap-xs">
+            <input type="password" id="fanartApiKey" value="${esc(cfg.fanartApiKey || '')}" placeholder="fanart.tv API-Key" autocomplete="off" class="font-body-sm text-body-sm text-on-surface bg-background border border-border-subtle rounded-lg px-md py-sm w-72 focus:outline-none focus:border-text-muted" />
+            <button type="button" class="p-xs text-text-muted hover:text-on-surface" onclick="const el = document.getElementById('fanartApiKey'); el.type = el.type === 'password' ? 'text' : 'password';"><span class="material-symbols-outlined text-[18px]">visibility</span></button>
+          </div>
+        </div>
+
+        <div class="flex items-center gap-md px-md flex-wrap">
+          <button type="button" id="fanartSaveBtn" class="px-md py-sm bg-text-high-contrast text-on-primary font-body-sm text-body-sm rounded-lg hover:scale-105 active:scale-95 transition-all font-bold">Speichern</button>
+          <button type="button" id="fanartTestBtn" class="px-md py-sm border border-border-subtle text-on-surface font-body-sm text-body-sm rounded-lg hover:bg-surface-bright transition-all">Key testen</button>
+          <button type="button" id="fanartScanBtn" class="px-md py-sm border border-border-subtle text-on-surface font-body-sm text-body-sm rounded-lg hover:bg-surface-bright transition-all">Fehlende Bilder erneut suchen</button>
+        </div>
+        <div id="fanartMsg" class="px-md font-body-sm text-body-sm"></div>
+        <div id="fanartStatus" class="px-md font-body-sm text-body-sm text-text-muted"></div>
+      </section>
     `;
 
     // Toggle styling handlers
@@ -1111,6 +1136,57 @@ const CumuAdmin = (function() {
         statusEl.innerHTML = `Error: ${err.message}`;
         statusEl.className = 'mt-sm px-md font-body-sm text-body-sm text-red-500 font-bold';
       }
+    });
+
+    // ── Artist pictures (fanart.tv) ──
+    const fanartMsg = (text, kind) => {
+      const el = document.getElementById('fanartMsg');
+      if (!el) return;
+      el.textContent = text;
+      el.className = `px-md font-body-sm text-body-sm ${kind === 'ok' ? 'text-green-600 font-bold' : kind === 'error' ? 'text-red-500 font-bold' : 'text-text-muted'}`;
+    };
+    let fanartTimer = null;
+    const showFanartStatus = async () => {
+      const el = document.getElementById('fanartStatus');
+      if (!el) { clearTimeout(fanartTimer); return; } // tab left
+      try {
+        const st = await CumuApi.get('/admin/artists/art/status');
+        if (!st.enabled) el.textContent = 'Ohne Key werden keine Künstlerbilder gesucht.';
+        else {
+          el.textContent = `${st.withImage} von ${st.total} Künstlern mit Bild, ${st.withBanner} mit Banner`
+            + (st.running ? ` · sucht gerade… (${st.pending} offen)` : st.pending ? ` · ${st.pending} noch nicht gesucht` : '')
+            + (st.pausedUntil ? ' · pausiert, fanart.tv/MusicBrainz nicht erreichbar' : '')
+            + (st.lastError && !st.running ? ` · Letzter Fehler: ${st.lastError}` : '');
+        }
+        clearTimeout(fanartTimer);
+        if (st.running) fanartTimer = setTimeout(showFanartStatus, 3000);
+      } catch (_) {}
+    };
+    showFanartStatus();
+
+    document.getElementById('fanartSaveBtn').addEventListener('click', async () => {
+      const key = document.getElementById('fanartApiKey').value.trim();
+      try {
+        await CumuApi.put('/admin/config', { fanartApiKey: key });
+        fanartMsg(key ? 'Gespeichert. Künstlerbilder werden im Hintergrund gesucht.' : 'Gespeichert. Ohne Key werden keine Bilder gesucht.', 'ok');
+        setTimeout(showFanartStatus, 800);
+      } catch (err) { fanartMsg(`Fehler: ${err.message}`, 'error'); }
+    });
+
+    document.getElementById('fanartTestBtn').addEventListener('click', async () => {
+      fanartMsg('Teste den Key bei fanart.tv…');
+      try {
+        const res = await CumuApi.post('/admin/fanart/test', { apiKey: document.getElementById('fanartApiKey').value.trim() });
+        fanartMsg(res.message, res.ok ? 'ok' : 'error');
+      } catch (err) { fanartMsg(`Fehler: ${err.message}`, 'error'); }
+    });
+
+    document.getElementById('fanartScanBtn').addEventListener('click', async () => {
+      try {
+        await CumuApi.post('/admin/artists/art/scan', { retry: true });
+        fanartMsg('Suche gestartet.', 'ok');
+        showFanartStatus();
+      } catch (err) { fanartMsg(`Fehler: ${err.message}`, 'error'); }
     });
 
     // Trigger library lookup

@@ -214,6 +214,16 @@ function initDB() {
   if (!albumCols.includes('mb_release_group_id')) db.exec("ALTER TABLE albums ADD COLUMN mb_release_group_id TEXT");
   if (!albumCols.includes('cover_status'))        db.exec("ALTER TABLE albums ADD COLUMN cover_status TEXT");
 
+  // Artist pictures from fanart.tv: image = round picture (artistthumb),
+  // banner = wide header (artistbackground). Both are files in the cover
+  // folder. art_status: 'found' | 'none' (fanart.tv has nothing) | 'nomatch'
+  // (no MusicBrainz artist) | 'error' (retried) | NULL (not looked up yet)
+  const artistCols = db.prepare('PRAGMA table_info(artists)').all().map(c => c.name);
+  if (!artistCols.includes('mb_artist_id'))   db.exec("ALTER TABLE artists ADD COLUMN mb_artist_id TEXT");
+  if (!artistCols.includes('banner'))         db.exec("ALTER TABLE artists ADD COLUMN banner TEXT");
+  if (!artistCols.includes('art_status'))     db.exec("ALTER TABLE artists ADD COLUMN art_status TEXT");
+  if (!artistCols.includes('art_checked_at')) db.exec("ALTER TABLE artists ADD COLUMN art_checked_at INTEGER");
+
   const playlistCols = db.prepare('PRAGMA table_info(playlists)').all().map(c => c.name);
   if (!playlistCols.includes('is_generated')) db.exec("ALTER TABLE playlists ADD COLUMN is_generated INTEGER DEFAULT 0");
 

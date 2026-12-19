@@ -117,7 +117,10 @@ data class Album(
 data class Artist(
     val id: String,
     val name: String = "",
+    /** Round artist picture (fanart.tv artistthumb, a file in the cover folder). */
     val image: String? = null,
+    /** Wide header of the artist page (fanart.tv artistbackground). */
+    val banner: String? = null,
     @SerialName("song_count") val songCount: Int? = null,
     @SerialName("album_count") val albumCount: Int? = null,
     /** Last time the user heard a song of it (library overview only). */

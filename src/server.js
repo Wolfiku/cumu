@@ -287,6 +287,11 @@ server.on('listening', async () => {
   started = true;
   await checkAutoSetup();
   startBackgroundScanner();
+  // Artist pictures from fanart.tv (only with a key), a little after start
+  setTimeout(() => {
+    try { require('./services/artistArt').start(require('./db').getDB()); }
+    catch (err) { console.error('[cumu] Artist pictures error:', err.message); }
+  }, 60 * 1000).unref();
   console.log(`[cumu] Listening on ${listenHost}:${PORT}`);
   console.log(`[cumu] Server running at http://${listenHost === '0.0.0.0' ? 'localhost' : listenHost}:${PORT}`);
   console.log(`[cumu] WebSocket endpoint: ws://localhost:${PORT}/ws`);

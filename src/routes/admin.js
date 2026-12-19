@@ -22,6 +22,7 @@ const { getDB, getConfig, setConfig, log, getOrCreateArtist } = require('../db')
 const { requireAuth, requireAdmin } = require('../middleware/auth');
 const { getOrCreateAlbum, cleanupOrphanedAlbums, resolveEditedSongAlbum } = require('../services/albums');
 const { dedupeLibrary, findDuplicateSong, getIgnoredFiles, ignoreFile, releaseIgnoredFiles } = require('../services/dedupe');
+const artistArt = require('../services/artistArt');
 const { testMistralKey } = require('../services/mistral');
 const { processSongLookup, triggerLibraryAutoLookup, queueSongForLookup } = require('../services/autoLookup');
 const covers = require('../services/coverArt');
@@ -535,6 +536,8 @@ function runLibraryScan() {
       runningScan = null;
       // The lookup may have moved songs between albums: tidy up right away
       try { runLibraryCorrection('scan'); } catch (err) { console.error('[cumu] Automatic correction error:', err.message); }
+      // New artists: their pictures from fanart.tv (only with a key)
+      try { artistArt.start(getDB()); } catch (err) { console.error('[cumu] Artist pictures error:', err.message); }
       try { require('../services/audioAnalysis').queueAnalysis(); } catch (_) {}
     });
   }
@@ -843,6 +846,7 @@ router.get('/config', requireAdmin, (req, res) => {
     mistralApiKey:          cfg.mistralApiKey || '',
     enableAiCorrection:     cfg.enableAiCorrection === true,
     aiModel:                cfg.aiModel || 'mistral-small-latest',
+    fanartApiKey:           cfg.fanartApiKey || '',
     coverPath:              covers.getCoverPath(),
     coverPathDefault:       covers.getDefaultCoverPath(),
     coverAutoEnabled:       covers.isCoverAutoEnabled(),
@@ -893,7 +897,7 @@ router.put('/config', requireAdmin, async (req, res) => {
     enablePublicPodcasts, podcastApiSource, podcastIndexKey,
     podcastIndexSecret, customPodcastFeeds,
     autoLookupEnabled, mistralApiKey, enableAiCorrection, aiModel,
-    coverPath, coverAutoEnabled, coverOnlineEnabled
+    coverPath, coverAutoEnabled, coverOnlineEnabled, fanartApiKey
   } = req.body;
 
   if (coverPath !== undefined) {
@@ -930,9 +934,34 @@ router.put('/config', requireAdmin, async (req, res) => {
   if (mistralApiKey !== undefined) setConfig('mistralApiKey', mistralApiKey);
   if (enableAiCorrection !== undefined) setConfig('enableAiCorrection', !!enableAiCorrection);
   if (aiModel !== undefined) setConfig('aiModel', aiModel);
+  if (fanartApiKey !== undefined) {
+    const changed = String(fanartApiKey || '').trim() !== String(getConfig().fanartApiKey || '').trim();
+    setConfig('fanartApiKey', String(fanartApiKey || '').trim());
+    // New key: artists that failed or were never looked up get a fresh try
+    if (changed && artistArt.isEnabled()) artistArt.retryAll(getDB());
+  }
 
   log('info', 'admin', 'Server config updated');
   res.json({ ok: true });
+});
+
+// ── ARTIST PICTURES (fanart.tv) ──────────────────────────────────────────────
+
+router.get('/artists/art/status', requireAdmin, (req, res) => {
+  res.json(artistArt.status(getDB()));
+});
+
+// Looks up missing artist pictures now. retry: also artists without result before
+router.post('/artists/art/scan', requireAdmin, (req, res) => {
+  if (!artistArt.isEnabled()) return res.status(400).json({ error: 'Zuerst einen fanart.tv API-Key eintragen' });
+  if (req.body?.retry) artistArt.retryAll(getDB());
+  else artistArt.start(getDB());
+  res.json(artistArt.status(getDB()));
+});
+
+router.post('/fanart/test', requireAdmin, async (req, res) => {
+  const key = req.body?.apiKey !== undefined ? req.body.apiKey : getConfig().fanartApiKey;
+  res.json(await artistArt.testKey(key));
 });
 
 // ── ALBUM COVERS ──────────────────────────────────────────────────────────────

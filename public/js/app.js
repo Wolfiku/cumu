@@ -878,6 +878,7 @@ function showToast(msg) {
     }
     // The same song the transition preloaded (fixed random pick in shuffle)
     const n = peekNextIndex();
+    rememberShuffleStep();
     queueIndex = n !== null ? n : (queueIndex + 1) % queue.length;
     shuffleNextIndex = null;
     playSong(queue[queueIndex]);
@@ -887,10 +888,11 @@ function showToast(msg) {
     if (isPartyGuest()) { partyControl('prev'); return; }
     if (isRemote()) { sendCommand(remote.deviceId, 'prev'); return; }
     if (!queue.length) return;
-    if (isShuffle && queue.length > 1) {
-      let prevIdx = Math.floor(Math.random() * queue.length);
-      if (prevIdx === queueIndex) prevIdx = (queueIndex - 1 + queue.length) % queue.length;
-      queueIndex = prevIdx;
+    const back = isShuffle && queue.length > 1 ? shuffleBackIndex() : -1;
+    if (back !== -1) {
+      // Shuffle: back to the song that really played before
+      queueIndex = back;
+      shuffleNextIndex = null;
     } else {
       queueIndex = (queueIndex - 1 + queue.length) % queue.length;
     }
@@ -1004,7 +1006,7 @@ function showToast(msg) {
           playSong(currentSong, !!currentSong.isPodcast || !!currentSong.is_audiobook);
         } else if (queue.length > 0 && (queueIndex + 1 < queue.length || repeatMode === 'all' || isShuffle)) {
           nextTrack();
-        } else if (autoplayEnabled && isMusic(currentSong)) {
+        } else if (autoplayEnabled && !isShuffle && isMusic(currentSong)) {
           // Queue over: continue with similar music
           loadAutoplay().then(ok => {
             if (ok && queueIndex + 1 < queue.length) nextTrack();
@@ -1079,6 +1081,12 @@ function showToast(msg) {
   let autoplayEnabled  = true;
   let queueIsPlaylist  = false; // the queue is a playlist: no autoplay after its end
   let shuffleNextIndex = null;   // next song in shuffle, picked once so it can be preloaded
+  // Shuffle plays every song of the queue once per round, in random order, then
+  // starts a new round: endless, and only songs of the queue (no autoplay).
+  // Tracked by song object, so adding, removing or moving songs keeps it right.
+  let shuffleQueueRef  = null;      // the queue the round belongs to
+  let shufflePlayed    = new Set(); // queue entries already played this round
+  let shuffleHistory   = [];        // entries played before, for "previous"
   let autoplayPromise  = null;
   let autoplayTriedFor = null;
 
@@ -1100,9 +1108,7 @@ function showToast(msg) {
     if (!queue.length || repeatMode === 'one') return null;
     if (isShuffle && queue.length > 1) {
       if (shuffleNextIndex === null || shuffleNextIndex === queueIndex || shuffleNextIndex >= queue.length) {
-        let n = Math.floor(Math.random() * queue.length);
-        if (n === queueIndex) n = (queueIndex + 1) % queue.length;
-        shuffleNextIndex = n;
+        shuffleNextIndex = pickShuffleIndex();
       }
       return shuffleNextIndex;
     }
@@ -1110,10 +1116,59 @@ function showToast(msg) {
     return repeatMode === 'all' ? 0 : null;
   }
 
+  function syncShuffleRound() {
+    if (shuffleQueueRef !== queue) {
+      shuffleQueueRef = queue;
+      shufflePlayed = new Set();
+      shuffleHistory = [];
+    }
+    const cur = queue[queueIndex];
+    if (cur) shufflePlayed.add(cur);
+  }
+
+  /** Shuffle switched on or off: the next round starts from the current song. */
+  function resetShuffleRound() {
+    shuffleQueueRef = null;
+    shuffleNextIndex = null;
+    preloadedNextId = null;
+  }
+
+  /** A random song of the queue not played in this round; a new round once all were. */
+  function pickShuffleIndex() {
+    syncShuffleRound();
+    let open = [];
+    queue.forEach((s, i) => { if (i !== queueIndex && !shufflePlayed.has(s)) open.push(i); });
+    if (!open.length) {
+      // Round over: all songs again, only the current one not right away
+      shufflePlayed = new Set([queue[queueIndex]]);
+      open = queue.map((_, i) => i).filter(i => i !== queueIndex);
+    }
+    return open[Math.floor(Math.random() * open.length)];
+  }
+
+  /** Before moving on in shuffle: remember the current song for "previous". */
+  function rememberShuffleStep() {
+    if (!isShuffle || !queue[queueIndex]) return;
+    syncShuffleRound();
+    shuffleHistory.push(queue[queueIndex]);
+    if (shuffleHistory.length > 500) shuffleHistory.shift();
+  }
+
+  /** Index of the song that played before in shuffle, or -1. */
+  function shuffleBackIndex() {
+    if (shuffleQueueRef !== queue) return -1;
+    while (shuffleHistory.length) {
+      const i = queue.indexOf(shuffleHistory.pop());
+      if (i !== -1 && i !== queueIndex) return i;
+    }
+    return -1;
+  }
+
   /** Appends similar music to the queue. Resolves true when songs were added. */
   function loadAutoplay() {
     if (autoplayPromise) return autoplayPromise;
-    if (!autoplayEnabled || queueIsPlaylist || !isMusic(currentSong) || !navigator.onLine || autoplayTriedFor === currentSong.id) return Promise.resolve(false);
+    // Shuffle stays within the queue: never foreign songs
+    if (!autoplayEnabled || queueIsPlaylist || isShuffle || !isMusic(currentSong) || !navigator.onLine || autoplayTriedFor === currentSong.id) return Promise.resolve(false);
     autoplayTriedFor = currentSong.id;
     const played = queue.slice(0, queueIndex + 1).filter(isMusic);
     const seeds = played.slice(-5).map(x => x.id);
@@ -1142,7 +1197,7 @@ function showToast(msg) {
     const cur = el.currentTime;
 
     // Autoplay: fetch early enough for a seamless crossfade into it
-    if (autoplayEnabled && peekNextIndex() === null && dur - cur < 30) loadAutoplay();
+    if (autoplayEnabled && !isShuffle && peekNextIndex() === null && dur - cur < 30) loadAutoplay();
 
     const ni = peekNextIndex();
     const next = ni !== null ? queue[ni] : null;
@@ -1196,6 +1251,7 @@ function showToast(msg) {
     standbyAudio.play().then(() => {
       // The new song is the current one from the start of the fade
       swapAudioElements();
+      rememberShuffleStep();
       queueIndex = ni;
       shuffleNextIndex = null;
       currentSong = queue[queueIndex];
@@ -1439,6 +1495,7 @@ function showToast(msg) {
     if (isPartyGuest()) { partyGuestNotice(); return; }
     if (isRemote()) { sendCommand(remote.deviceId, 'shuffle', { value: !isShuffle }); }
     isShuffle = !isShuffle;
+    resetShuffleRound();
     showToast(isShuffle ? 'Shuffle enabled' : 'Shuffle disabled');
     updatePlayerUI();
   }
@@ -2133,7 +2190,7 @@ function showToast(msg) {
     return `
       <div class="group cursor-pointer flex flex-col items-center gap-xs p-md rounded-xl bg-surface-container-low hover:bg-surface-bright transition-all min-w-0" onclick="navigate('artist', '${esc(a.id)}')">
         <div class="w-24 h-24 rounded-full overflow-hidden bg-surface-container shadow-sm flex-shrink-0">
-          ${a.image ? `<img src="${a.image}" class="w-full h-full object-cover" />` : `<div class="w-full h-full flex items-center justify-center text-text-muted"><span class="material-symbols-outlined text-[36px]">person</span></div>`}
+          ${a.image ? `<img src="${esc(artistImageUrl(a.image))}" class="w-full h-full object-cover" loading="lazy" />` : `<div class="w-full h-full flex items-center justify-center text-text-muted"><span class="material-symbols-outlined text-[36px]">person</span></div>`}
         </div>
         <span class="w-full text-center text-body-lg font-bold text-text-high-contrast truncate mt-xs">${esc(a.name)}</span>
         <span class="text-body-sm text-text-muted">Artist</span>
@@ -2151,11 +2208,17 @@ function showToast(msg) {
       </div>`;
   }
 
+  /** Artist pictures (fanart.tv) are files in the cover folder, served by cumu. */
+  function artistImageUrl(f) {
+    if (!f) return null;
+    return /^(https?:|\/)/.test(f) ? f : `/stream/cover/${encodeURIComponent(f)}`;
+  }
+
   function renderTopResult(top) {
     const it = top.item;
     let cover, title, subtitle, onclick, label, round = false;
     if (top.type === 'artist') {
-      cover = it.image || null; title = it.name; subtitle = 'Artist'; label = 'Artist'; round = true;
+      cover = artistImageUrl(it.image); title = it.name; subtitle = 'Artist'; label = 'Artist'; round = true;
       onclick = `navigate('artist','${esc(it.id)}')`;
     } else if (top.type === 'album') {
       cover = it.cover ? `/stream/cover/${it.cover}` : null; title = it.title;
@@ -3459,7 +3522,7 @@ function showToast(msg) {
             ${renderCarousel(featuredArtists.map(a => `
                 <div class="group cursor-pointer flex flex-col items-center gap-xs p-md rounded-xl bg-surface-container-low hover:bg-surface-bright transition-all h-full" onclick="navigate('artist', '${esc(a.id)}')">
                   <div class="w-20 h-20 rounded-full overflow-hidden bg-surface-container shadow-sm flex-shrink-0">
-                    ${a.image ? `<img src="${a.image}" class="w-full h-full object-cover" />` : `<div class="w-full h-full flex items-center justify-center text-text-muted"><span class="material-symbols-outlined text-[32px]">person</span></div>`}
+                    ${a.image ? `<img src="${esc(artistImageUrl(a.image))}" class="w-full h-full object-cover" loading="lazy" />` : `<div class="w-full h-full flex items-center justify-center text-text-muted"><span class="material-symbols-outlined text-[32px]">person</span></div>`}
                   </div>
                   <span class="text-body-md font-bold text-text-high-contrast truncate mt-xs text-center max-w-full">${esc(a.name)}</span>
                 </div>
@@ -4140,13 +4203,18 @@ function showToast(msg) {
 
     const songsCount = artist.song_count || (artist.songs || []).length;
     const albumsCount = artist.album_count || (artist.albums || []).length;
-    const coverSrc = artist.cover ? `/stream/cover/${artist.cover}` : null;
+    // Header: the fanart.tv banner, else the artist picture, else an album cover
+    const firstCover = (artist.albums || []).find(a => a.cover)?.cover;
+    const bannerSrc = artistImageUrl(artist.banner);
+    const coverSrc = bannerSrc || artistImageUrl(artist.image) || (firstCover ? `/stream/cover/${encodeURIComponent(firstCover)}` : null);
 
     main.innerHTML = `
       <div class="max-w-[1280px] mx-auto space-y-xl">
         <!-- Artist Hero Section -->
         <section class="relative w-full min-h-[360px] overflow-hidden flex items-end rounded-xl bg-surface-container p-gutter md:p-margin-desktop relative">
-          ${coverSrc ? `<div class="absolute inset-0 bg-cover bg-center opacity-30 blur-sm" style="background-image: url('${coverSrc}')"></div>` : ''}
+          ${coverSrc ? (bannerSrc
+            ? `<div class="absolute inset-0 bg-cover bg-center" style="background-image: url('${esc(coverSrc)}')"></div><div class="absolute inset-0 bg-gradient-to-t from-surface-container via-surface-container/60 to-transparent"></div>`
+            : `<div class="absolute inset-0 bg-cover bg-center opacity-30 blur-sm" style="background-image: url('${esc(coverSrc)}')"></div>`) : ''}
           <div class="relative z-10 w-full">
             <span class="text-label-caps font-label-caps text-text-muted uppercase tracking-wider">Artist Profile</span>
             <h1 class="font-display-xl text-display-xl text-text-high-contrast mb-sm tracking-tighter font-bold">${esc(artist.name)}</h1>
@@ -6367,7 +6435,7 @@ function showToast(msg) {
       case 'prev': prevTrack(); break;
       case 'seek': if (activeAudio && typeof a.position === 'number') { try { activeAudio.currentTime = a.position; } catch (_) {} } break;
       case 'volume': if (typeof a.value === 'number') setVolume(a.value); break;
-      case 'shuffle': isShuffle = !!a.value; updatePlayerUI(); break;
+      case 'shuffle': isShuffle = !!a.value; resetShuffleRound(); updatePlayerUI(); break;
       case 'repeat': if (['none', 'all', 'one'].includes(a.value)) { repeatMode = a.value; updatePlayerUI(); } break;
       case 'play_songs':
         if (Array.isArray(a.songs) && a.songs.length) {
