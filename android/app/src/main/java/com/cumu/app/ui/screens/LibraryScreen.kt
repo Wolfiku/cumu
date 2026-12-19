@@ -84,8 +84,10 @@ import com.cumu.app.ui.components.rememberLoad
 import com.cumu.app.ui.theme.LocalAccents
 import kotlinx.coroutines.launch
 
-private enum class LibFilter(val label: String) { All("Alle"), Playlists("Playlists"), Albums("Alben"), Artists("Künstler") }
+private enum class LibFilter(val label: String) { All("Start"), Playlists("Playlists"), Albums("Alben"), Artists("Künstler") }
 
+/** Albums on the Start tab: heard within this many days. */
+private const val START_ALBUM_DAYS = 40
 
 @Composable
 @OptIn(ExperimentalMaterial3Api::class)
@@ -115,6 +117,12 @@ fun LibraryScreen() {
                 val pinned = data.pinned.toSet()
                 // Playlists pinned in the web app come first, like there
                 val playlists = remember(data) { data.playlists.sortedBy { "playlist:${it.id}" !in pinned } }
+                // Start: only playlists the user made or may edit, and albums of the last 40 days
+                val startPlaylists = remember(playlists) { playlists.filter { !it.readOnly && (it.isOwn || it.access == "editor") } }
+                val startAlbums = remember(data) {
+                    val since = System.currentTimeMillis() / 1000 - START_ALBUM_DAYS * 24 * 3600
+                    data.albums.filter { (it.lastPlayed ?: 0L) >= since }
+                }
                 LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
                     if (filter == LibFilter.All || filter == LibFilter.Playlists) {
                         if (data.showFavorites || data.favorites.isNotEmpty()) {
@@ -131,7 +139,8 @@ fun LibraryScreen() {
                         }
                     }
                     if (filter == LibFilter.All || filter == LibFilter.Playlists) {
-                        items(playlists, key = { "p-" + it.id }) { p -> PlaylistEntry(p, "playlist:${p.id}" in pinned, Modifier.animateItem()) }
+                        val shown = if (filter == LibFilter.All) startPlaylists else playlists
+                        items(shown, key = { "p-" + it.id }) { p -> PlaylistEntry(p, "playlist:${p.id}" in pinned, Modifier.animateItem()) }
                     }
                     val hint = when {
                         filter == LibFilter.Albums && data.albums.isNotEmpty() -> "Alben, die du in den letzten 3 Monaten gehört hast"
@@ -148,10 +157,22 @@ fun LibraryScreen() {
                             )
                         }
                     }
-                    if (filter == LibFilter.All || filter == LibFilter.Albums) {
-                        items(data.albums, key = { "a-" + it.id }) { a -> AlbumEntry(a, Modifier.animateItem()) }
+                    if (filter == LibFilter.All && startAlbums.isNotEmpty()) {
+                        item(key = "start-albums-hint") {
+                            Text(
+                                "Alben der letzten $START_ALBUM_DAYS Tage",
+                                Modifier.padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 4.dp).animateItem(),
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
-                    if (filter == LibFilter.All || filter == LibFilter.Artists) {
+                    if (filter == LibFilter.All || filter == LibFilter.Albums) {
+                        val shown = if (filter == LibFilter.All) startAlbums else data.albums
+                        items(shown, key = { "a-" + it.id }) { a -> AlbumEntry(a, Modifier.animateItem()) }
+                    }
+                    // Artists only behind their own tab, never on Start
+                    if (filter == LibFilter.Artists) {
                         items(data.artists, key = { "ar-" + it.id }) { a -> ArtistEntry(a, Modifier.animateItem()) }
                     }
                     val empty = when (filter) {
