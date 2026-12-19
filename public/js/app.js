@@ -2190,7 +2190,7 @@ function showToast(msg) {
     return `
       <div class="group cursor-pointer flex flex-col items-center gap-xs p-md rounded-xl bg-surface-container-low hover:bg-surface-bright transition-all min-w-0" onclick="navigate('artist', '${esc(a.id)}')">
         <div class="w-24 h-24 rounded-full overflow-hidden bg-surface-container shadow-sm flex-shrink-0">
-          ${a.image ? `<img src="${a.image}" class="w-full h-full object-cover" />` : `<div class="w-full h-full flex items-center justify-center text-text-muted"><span class="material-symbols-outlined text-[36px]">person</span></div>`}
+          ${a.image ? `<img src="${esc(artistImageUrl(a.image))}" class="w-full h-full object-cover" loading="lazy" />` : `<div class="w-full h-full flex items-center justify-center text-text-muted"><span class="material-symbols-outlined text-[36px]">person</span></div>`}
         </div>
         <span class="w-full text-center text-body-lg font-bold text-text-high-contrast truncate mt-xs">${esc(a.name)}</span>
         <span class="text-body-sm text-text-muted">Artist</span>
@@ -2208,11 +2208,17 @@ function showToast(msg) {
       </div>`;
   }
 
+  /** Artist pictures (fanart.tv) are files in the cover folder, served by cumu. */
+  function artistImageUrl(f) {
+    if (!f) return null;
+    return /^(https?:|\/)/.test(f) ? f : `/stream/cover/${encodeURIComponent(f)}`;
+  }
+
   function renderTopResult(top) {
     const it = top.item;
     let cover, title, subtitle, onclick, label, round = false;
     if (top.type === 'artist') {
-      cover = it.image || null; title = it.name; subtitle = 'Artist'; label = 'Artist'; round = true;
+      cover = artistImageUrl(it.image); title = it.name; subtitle = 'Artist'; label = 'Artist'; round = true;
       onclick = `navigate('artist','${esc(it.id)}')`;
     } else if (top.type === 'album') {
       cover = it.cover ? `/stream/cover/${it.cover}` : null; title = it.title;
@@ -3516,7 +3522,7 @@ function showToast(msg) {
             ${renderCarousel(featuredArtists.map(a => `
                 <div class="group cursor-pointer flex flex-col items-center gap-xs p-md rounded-xl bg-surface-container-low hover:bg-surface-bright transition-all h-full" onclick="navigate('artist', '${esc(a.id)}')">
                   <div class="w-20 h-20 rounded-full overflow-hidden bg-surface-container shadow-sm flex-shrink-0">
-                    ${a.image ? `<img src="${a.image}" class="w-full h-full object-cover" />` : `<div class="w-full h-full flex items-center justify-center text-text-muted"><span class="material-symbols-outlined text-[32px]">person</span></div>`}
+                    ${a.image ? `<img src="${esc(artistImageUrl(a.image))}" class="w-full h-full object-cover" loading="lazy" />` : `<div class="w-full h-full flex items-center justify-center text-text-muted"><span class="material-symbols-outlined text-[32px]">person</span></div>`}
                   </div>
                   <span class="text-body-md font-bold text-text-high-contrast truncate mt-xs text-center max-w-full">${esc(a.name)}</span>
                 </div>
@@ -4197,13 +4203,18 @@ function showToast(msg) {
 
     const songsCount = artist.song_count || (artist.songs || []).length;
     const albumsCount = artist.album_count || (artist.albums || []).length;
-    const coverSrc = artist.cover ? `/stream/cover/${artist.cover}` : null;
+    // Header: the fanart.tv banner, else the artist picture, else an album cover
+    const firstCover = (artist.albums || []).find(a => a.cover)?.cover;
+    const bannerSrc = artistImageUrl(artist.banner);
+    const coverSrc = bannerSrc || artistImageUrl(artist.image) || (firstCover ? `/stream/cover/${encodeURIComponent(firstCover)}` : null);
 
     main.innerHTML = `
       <div class="max-w-[1280px] mx-auto space-y-xl">
         <!-- Artist Hero Section -->
         <section class="relative w-full min-h-[360px] overflow-hidden flex items-end rounded-xl bg-surface-container p-gutter md:p-margin-desktop relative">
-          ${coverSrc ? `<div class="absolute inset-0 bg-cover bg-center opacity-30 blur-sm" style="background-image: url('${coverSrc}')"></div>` : ''}
+          ${coverSrc ? (bannerSrc
+            ? `<div class="absolute inset-0 bg-cover bg-center" style="background-image: url('${esc(coverSrc)}')"></div><div class="absolute inset-0 bg-gradient-to-t from-surface-container via-surface-container/60 to-transparent"></div>`
+            : `<div class="absolute inset-0 bg-cover bg-center opacity-30 blur-sm" style="background-image: url('${esc(coverSrc)}')"></div>`) : ''}
           <div class="relative z-10 w-full">
             <span class="text-label-caps font-label-caps text-text-muted uppercase tracking-wider">Artist Profile</span>
             <h1 class="font-display-xl text-display-xl text-text-high-contrast mb-sm tracking-tighter font-bold">${esc(artist.name)}</h1>

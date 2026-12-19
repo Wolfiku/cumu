@@ -16,6 +16,7 @@ const { requireAuth, requireAdmin } = require('../middleware/auth');
 const { fetchPodcastSearchResults } = require('./podcasts');
 const { searchLibrary, prepareQuery, scoreText } = require('../services/search');
 const audiobooks = require('../services/audiobooks');
+const artistArt = require('../services/artistArt');
 const { musicOnly, isSpeechGenre } = audiobooks;
 const sharing = require('../services/playlistSharing');
 const social = require('../services/social');
@@ -507,6 +508,8 @@ router.get('/artists/:id', requireAuth, (req, res) => {
   // Songs carry the artist name and album cover like every other list
   const songs  = db.prepare(`SELECT s.*, al.title as album_title, COALESCE(al.cover, s.cover) as cover, ar.name as artist_name FROM songs s LEFT JOIN albums al ON al.id=s.album_id LEFT JOIN artists ar ON ar.id=s.artist_id WHERE s.artist_id=? AND ${musicOnly('s')} ORDER BY s.created_at DESC`).all(req.params.id);
   const books = audiobooks.listBooks(db, req.user.id).filter(b => b.artist_id === req.params.id);
+  // No pictures yet: fanart.tv is asked in the background (next visit shows them)
+  if (songs.length) artistArt.request(db, artist);
   res.json({ ...artist, albums, songs, audiobooks: books });
 });
 

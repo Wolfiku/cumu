@@ -8,6 +8,7 @@ import coil3.PlatformContext
 import coil3.SingletonImageLoader
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.crossfade
+import okio.Path.Companion.toOkioPath
 import com.cumu.app.data.ApiClient
 import com.cumu.app.data.DownloadStore
 import com.cumu.app.data.Repository
@@ -52,6 +53,14 @@ class CumuApplication : Application(), SingletonImageLoader.Factory {
         ImageLoader.Builder(context)
             .components { add(OkHttpNetworkFetcherFactory(callFactory = { api.baseHttp })) }
             .crossfade(true)
+            // Covers and artist pictures stay on the phone (their names never
+            // change on the server), so they show offline and load only once
+            .diskCache {
+                coil3.disk.DiskCache.Builder()
+                    .directory(context.cacheDir.resolve("image_cache").toOkioPath())
+                    .maxSizeBytes(300L * 1024 * 1024)
+                    .build()
+            }
             .build()
 
     companion object {

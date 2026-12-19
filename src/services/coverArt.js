@@ -148,6 +148,13 @@ async function relocateCovers(db) {
         .forEach(r => { if (OWN_COVER_NAME.test(r.cover)) names.add(r.cover); });
     } catch {}
   }
+  // Artist pictures (fanart.tv) live in the cover folder too
+  for (const column of ['image', 'banner']) {
+    try {
+      db.prepare(`SELECT DISTINCT ${column} AS f FROM artists WHERE ${column} IS NOT NULL`).all()
+        .forEach(r => { if (OWN_COVER_NAME.test(r.f)) names.add(r.f); });
+    } catch {}
+  }
   const sources = coverSearchDirs().filter(dir => path.resolve(dir) !== path.resolve(target));
   let moved = 0, failed = 0;
   for (const name of names) {
@@ -170,7 +177,7 @@ async function relocateCovers(db) {
 /** Deletes a cover file if nothing in the library uses it any more. */
 function deleteCoverIfUnused(db, filename) {
   if (!filename || !OWN_COVER_NAME.test(filename)) return;
-  const used = db.prepare('SELECT 1 FROM albums WHERE cover = ? UNION SELECT 1 FROM songs WHERE cover = ? LIMIT 1').get(filename, filename);
+  const used = db.prepare('SELECT 1 FROM albums WHERE cover = ? UNION SELECT 1 FROM songs WHERE cover = ? UNION SELECT 1 FROM artists WHERE image = ? OR banner = ? LIMIT 1').get(filename, filename, filename, filename);
   if (used) return;
   const file = path.join(getCoverPath(), filename);
   try { fs.unlinkSync(file); } catch {}
@@ -340,5 +347,5 @@ function coverCounts(db) {
 module.exports = {
   getCoverPath, getDefaultCoverPath, isCoverAutoEnabled, isCoverOnlineEnabled, initCoverSettings,
   findCoverFile, saveCover, moveIntoCoverDir, relocateCovers, deleteCoverIfUnused,
-  findAlbumCover, updateAlbumCover, albumWithArtist, coverCounts,
+  findAlbumCover, updateAlbumCover, albumWithArtist, coverCounts, httpGet,
 };

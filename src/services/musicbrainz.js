@@ -322,4 +322,20 @@ async function searchReleaseGroup(albumTitle, artist) {
   return rg ? { id: rg.id, title: rg.title } : null;
 }
 
-module.exports = { searchMusicBrainz, searchReleaseGroup, sameName };
+/**
+ * MusicBrainz id of an artist, found by name (for fanart.tv). Returns the id
+ * or null when no artist matches well enough; throws when MusicBrainz is down.
+ */
+async function searchArtist(name) {
+  const term = cleanQueryTerm(name);
+  if (!term) return null;
+  const url = `https://musicbrainz.org/ws/2/artist/?query=${encodeURIComponent(`artist:"${term}"`)}&fmt=json&limit=10`;
+  const body = await fetchJson(url);
+  const artists = (body?.artists || []).filter(a => Number(a.score) >= 85 && sameName(a.name, name));
+  if (!artists.length) return null;
+  // Several with the same name: the best known one (most releases / tags)
+  artists.sort((a, b) => Number(b.score) - Number(a.score) || (b.tags?.length || 0) - (a.tags?.length || 0));
+  return artists[0].id;
+}
+
+module.exports = { searchMusicBrainz, searchReleaseGroup, searchArtist, sameName };
