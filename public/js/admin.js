@@ -1052,7 +1052,7 @@ const CumuAdmin = (function() {
         <div class="flex justify-between items-center p-md rounded-lg hover:bg-surface-bright transition-colors flex-wrap gap-md">
           <div class="flex flex-col gap-xs">
             <span class="font-body-lg text-body-lg text-on-surface font-semibold">fanart.tv API-Key <span class="text-primary text-body-sm">(empfohlen)</span></span>
-            <span class="font-body-sm text-body-sm text-text-muted">Deinen persönlichen Key bekommst du kostenlos mit einem Konto auf fanart.tv (Profil → API).</span>
+            <span class="font-body-sm text-body-sm text-text-muted">Künstlerbilder gehen auch ohne: cumu hat einen eigenen Projekt-Key. Mit deinem persönlichen Key (kostenlos mit einem Konto auf fanart.tv, Profil → API) kommen neue Bilder schneller an.</span>
           </div>
           <div class="flex items-center gap-xs">
             <input type="password" id="fanartApiKey" value="${esc(cfg.fanartApiKey || '')}" placeholder="fanart.tv API-Key" autocomplete="off" class="font-body-sm text-body-sm text-on-surface bg-background border border-border-subtle rounded-lg px-md py-sm w-72 focus:outline-none focus:border-text-muted" />
@@ -1151,7 +1151,7 @@ const CumuAdmin = (function() {
       if (!el) { clearTimeout(fanartTimer); return; } // tab left
       try {
         const st = await CumuApi.get('/admin/artists/art/status');
-        if (!st.enabled) el.textContent = 'Ohne Key werden keine Künstlerbilder gesucht.';
+        if (!st.enabled) el.textContent = 'Kein fanart.tv-Key: es werden keine Künstlerbilder gesucht.';
         else {
           el.textContent = `${st.withImage} von ${st.total} Künstlern mit Bild, ${st.withBanner} mit Banner`
             + (st.running ? ` · sucht gerade… (${st.pending} offen)` : st.pending ? ` · ${st.pending} noch nicht gesucht` : '')
@@ -1168,7 +1168,7 @@ const CumuAdmin = (function() {
       const key = document.getElementById('fanartApiKey').value.trim();
       try {
         await CumuApi.put('/admin/config', { fanartApiKey: key });
-        fanartMsg(key ? 'Gespeichert. Künstlerbilder werden im Hintergrund gesucht.' : 'Gespeichert. Ohne Key werden keine Bilder gesucht.', 'ok');
+        fanartMsg(key ? 'Gespeichert. Künstlerbilder werden im Hintergrund gesucht.' : 'Gespeichert. cumu nutzt nur seinen Projekt-Key.', 'ok');
         setTimeout(showFanartStatus, 800);
       } catch (err) { fanartMsg(`Fehler: ${err.message}`, 'error'); }
     });

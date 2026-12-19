@@ -2,10 +2,9 @@
  * src/services/artistArt.js
  * Artist pictures from fanart.tv.
  *
- * With a fanart.tv API key cumu looks up every artist once. fanart.tv's terms:
- * the project key (FANART_PROJECT_KEY, once cumu has one) is sent as api_key,
- * the admin's personal key (admin setting "fanartApiKey") in addition as
- * client_key. Until there is a project key, the personal key is the api_key.
+ * cumu looks up every artist once. As fanart.tv's terms ask, cumu's project
+ * key is sent as api_key and the admin's personal key (admin setting
+ * "fanartApiKey", optional but recommended) in addition as client_key.
  *
  *   1. the artist's MusicBrainz id, by name (stored in artists.mb_artist_id)
  *   2. fanart.tv's images for that id:
@@ -35,8 +34,10 @@ const RECHECK_NONE_S = 30 * 24 * 3600;
 const RECHECK_ERROR_S = 24 * 3600;
 const MAX_ERRORS_IN_A_ROW = 3;
 
-// cumu's project key from fanart.tv (none yet: then only personal keys work)
-const PROJECT_KEY = String(process.env.FANART_PROJECT_KEY || '').trim();
+// cumu's project key from fanart.tv (meant to ship with the app). FANART_PROJECT_KEY
+// replaces it; an empty value switches it off, then only a personal key works.
+const DEFAULT_PROJECT_KEY = 'e12391a777ebb94332a85bce678c6c37';
+const PROJECT_KEY = String(process.env.FANART_PROJECT_KEY ?? DEFAULT_PROJECT_KEY).trim();
 
 function getFanartKey() {
   return String(getConfig().fanartApiKey || '').trim();
@@ -101,7 +102,7 @@ async function testKey(key) {
   try {
     // Radiohead: fanart.tv has images for it
     await fetchFanart('a74b1b7f-71a5-4011-9441-d0b5e4122711', String(key).trim());
-    return { ok: true, message: 'fanart.tv akzeptiert den Key' };
+    return { ok: true, message: String(key || '').trim() ? 'fanart.tv akzeptiert den Key' : 'fanart.tv erreichbar (cumu-Projekt-Key, ohne persönlichen Key)' };
   } catch (err) {
     return { ok: false, message: err instanceof KeyError ? 'fanart.tv lehnt den Key ab. Ist er richtig kopiert?' : `fanart.tv nicht erreichbar (${err.message})` };
   }
