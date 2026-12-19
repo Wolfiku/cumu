@@ -4219,6 +4219,7 @@ function showToast(msg) {
             <span class="text-label-caps font-label-caps text-text-muted uppercase tracking-wider">Artist Profile</span>
             <h1 class="font-display-xl text-display-xl text-text-high-contrast mb-sm tracking-tighter font-bold">${esc(artist.name)}</h1>
             <p class="font-title-md text-title-md text-text-muted">${albumsCount} Alben &middot; ${songsCount} Tracks</p>
+            ${artist.banner || artist.image ? `<p class="text-body-xs text-text-muted mt-xs">Künstlerbilder von <a href="https://fanart.tv" target="_blank" rel="noopener" class="underline hover:text-text-high-contrast" onclick="event.stopPropagation()">fanart.tv</a></p>` : ''}
             <div class="mt-lg flex gap-md">
               <button class="bg-text-high-contrast text-on-primary px-6 py-2 rounded font-label-caps text-label-caps tracking-wider hover:scale-105 transition-transform duration-200 active:scale-95 flex items-center gap-2" onclick="CumuApp.playArtist('${artist.id}')">
                 <span class="material-symbols-outlined text-[18px]">play_arrow</span> play all
