@@ -167,6 +167,12 @@ private fun ArtistHeader(artist: Artist, songs: List<Song>, modifier: Modifier) 
                 ).joinToString(" · "),
                 color = Color.White.copy(alpha = 0.85f), style = MaterialTheme.typography.bodyMedium,
             )
+            // fanart.tv's terms: tell users where the artist pictures come from
+            if (artist.banner != null || artist.image != null) Text(
+                "Künstlerbilder von fanart.tv",
+                Modifier.padding(top = 2.dp),
+                color = Color.White.copy(alpha = 0.6f), style = MaterialTheme.typography.labelSmall,
+            )
         }
     }
 }

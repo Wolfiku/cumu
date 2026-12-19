@@ -2,8 +2,11 @@
  * src/services/artistArt.js
  * Artist pictures from fanart.tv.
  *
- * With a fanart.tv API key (admin setting "fanartApiKey", a personal key for
- * now) cumu looks up every artist once:
+ * With a fanart.tv API key cumu looks up every artist once. fanart.tv's terms:
+ * the project key (FANART_PROJECT_KEY, once cumu has one) is sent as api_key,
+ * the admin's personal key (admin setting "fanartApiKey") in addition as
+ * client_key. Until there is a project key, the personal key is the api_key.
+ *
  *   1. the artist's MusicBrainz id, by name (stored in artists.mb_artist_id)
  *   2. fanart.tv's images for that id:
  *        artistthumb      → artists.image  (round artist picture)
@@ -32,12 +35,23 @@ const RECHECK_NONE_S = 30 * 24 * 3600;
 const RECHECK_ERROR_S = 24 * 3600;
 const MAX_ERRORS_IN_A_ROW = 3;
 
+// cumu's project key from fanart.tv (none yet: then only personal keys work)
+const PROJECT_KEY = String(process.env.FANART_PROJECT_KEY || '').trim();
+
 function getFanartKey() {
   return String(getConfig().fanartApiKey || '').trim();
 }
 
 function isEnabled() {
-  return !!getFanartKey();
+  return !!(PROJECT_KEY || getFanartKey());
+}
+
+/** Query string with the keys as fanart.tv's terms ask for. */
+function keyQuery(personal) {
+  if (PROJECT_KEY) {
+    return `api_key=${encodeURIComponent(PROJECT_KEY)}` + (personal ? `&client_key=${encodeURIComponent(personal)}` : '');
+  }
+  return `api_key=${encodeURIComponent(personal)}`;
 }
 
 // ── fanart.tv ────────────────────────────────────────────────────────────────
@@ -67,7 +81,8 @@ class KeyError extends Error {}
  * refuses and Error when it can't be reached.
  */
 async function fetchFanart(mbid, key = getFanartKey()) {
-  const url = `https://webservice.fanart.tv/v3/music/${encodeURIComponent(mbid)}?api_key=${encodeURIComponent(key)}`;
+  key = String(key || '').trim();
+  const url = `https://webservice.fanart.tv/v3/music/${encodeURIComponent(mbid)}?${keyQuery(key)}`;
   const { status, body } = await getJson(url);
   if (status === 401 || status === 403) throw new KeyError('fanart.tv lehnt den API-Key ab');
   if (status === 404) return null;
@@ -82,7 +97,7 @@ async function fetchFanart(mbid, key = getFanartKey()) {
 
 /** Checks a key (admin "test" button) with a well-known artist. */
 async function testKey(key) {
-  if (!String(key || '').trim()) return { ok: false, message: 'Kein API-Key angegeben' };
+  if (!String(key || '').trim() && !PROJECT_KEY) return { ok: false, message: 'Kein API-Key angegeben' };
   try {
     // Radiohead: fanart.tv has images for it
     await fetchFanart('a74b1b7f-71a5-4011-9441-d0b5e4122711', String(key).trim());
