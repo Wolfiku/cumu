@@ -21,6 +21,7 @@ import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.ShuffleOrder
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.cumu.app.CumuApplication
@@ -90,6 +91,9 @@ class PlaybackService : MediaSessionService() {
             private var counted = false
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                // A new list started (or a song of it was picked): the shuffle round starts here
+                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) newShuffleRound()
+                else continueShuffle()
                 counted = false
                 if (main.isPlaying) countCurrent()
                 mainNorm = applyNormalization(mainEnhancer, songOf(mediaItem))
@@ -112,6 +116,15 @@ class PlaybackService : MediaSessionService() {
 
             override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
                 if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) faderKey = null
+                continueShuffle()
+            }
+
+            override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
+                newShuffleRound()
+            }
+
+            override fun onRepeatModeChanged(repeatMode: Int) {
+                continueShuffle()
             }
 
             private fun countCurrent() {
@@ -215,6 +228,31 @@ class PlaybackService : MediaSessionService() {
         runCatching { enhancer?.setTargetGain((boostDb * 100).toInt()) }
         val cutDb = if (db < 0) db else 0.0
         return 10.0.pow(cutDb / 20.0).toFloat()
+    }
+
+    // ── Shuffle ──────────────────────────────────────────────────────────────
+    //
+    // Shuffle works like in every other player: endless, only songs of the
+    // queue, and every song once per round before any comes again. A round
+    // starts at the current song; when its last song plays, the next round is
+    // shuffled anew (no fixed loop, no autoplay of foreign songs).
+
+    /** Starts a new round: the current song first, all others in random order. */
+    private fun newShuffleRound() {
+        val count = main.mediaItemCount
+        if (!main.shuffleModeEnabled || count < 2) return
+        val cur = main.currentMediaItemIndex.coerceIn(0, count - 1)
+        val order = (listOf(cur) + (0 until count).filter { it != cur }.shuffled()).toIntArray()
+        main.setShuffleOrder(ShuffleOrder.DefaultShuffleOrder(order, System.nanoTime()))
+    }
+
+    /** The last song of the round plays: shuffle the next round, so playback goes on. */
+    private fun continueShuffle() {
+        if (!main.shuffleModeEnabled || main.mediaItemCount < 2) return
+        if (main.repeatMode == Player.REPEAT_MODE_ONE) return
+        val timeline = main.currentTimeline
+        if (timeline.isEmpty) return
+        if (main.currentMediaItemIndex == timeline.getLastWindowIndex(true)) newShuffleRound()
     }
 
     private fun applyMainVolume() {
