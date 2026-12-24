@@ -505,15 +505,17 @@ install_node() {
 install_node
 
 # Install git, curl, wget, rsync and ffmpeg (audio analysis: silence & loudness)
+# and fpcalc from chromaprint (recognizes songs by their sound)
 case "$OS_ID" in
   ubuntu|debian|linuxmint|pop)
-    apt-get install -y --no-install-recommends git curl wget rsync ffmpeg
+    apt-get install -y --no-install-recommends git curl wget rsync ffmpeg libchromaprint-tools
     ;;
   fedora|rhel|centos|rocky|almalinux)
     dnf install -y git curl wget rsync ffmpeg || dnf install -y git curl wget rsync || yum install -y git curl wget rsync
+    dnf install -y chromaprint-tools || log "fpcalc (chromaprint-tools) nicht gefunden: Lieder werden nur über Text erkannt."
     ;;
   arch|manjaro)
-    pacman -Sy --noconfirm git curl wget rsync ffmpeg
+    pacman -Sy --noconfirm git curl wget rsync ffmpeg chromaprint
     ;;
 esac
 

@@ -147,7 +147,7 @@ function refusal(db, fromId, toUser, kind) {
 /** Title, subtitle and cover of a shared item, or null when it is gone / not visible to `viewerId`. */
 function itemInfo(db, type, id, viewerId) {
   if (type === 'song') {
-    const s = db.prepare(`SELECT s.id, s.title, ar.name AS artist_name, al.title AS album_title, COALESCE(al.cover, s.cover) AS cover, s.is_audiobook
+    const s = db.prepare(`SELECT s.id, s.title, COALESCE(s.artist_credit, ar.name) AS artist_name, al.title AS album_title, COALESCE(al.cover, s.cover) AS cover, s.is_audiobook
       FROM songs s LEFT JOIN artists ar ON ar.id = s.artist_id LEFT JOIN albums al ON al.id = s.album_id WHERE s.id = ?`).get(id);
     return s && { title: s.title, subtitle: [s.artist_name, s.album_title].filter(Boolean).join(' · '), cover: s.cover };
   }

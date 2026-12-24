@@ -18,6 +18,9 @@
 const path = require('path');
 const { cleanupOrphanedAlbums, commonMainArtist, sharedParticipant, knownArtists, creditAlbumTo, pickAlbumToKeep } = require('./albums');
 
+// Albums of one name that MusicBrainz knows as two (Weezer's "Weezer")
+const differentReleases = (a, b) => !!(a.mb_release_group_id && b.mb_release_group_id && a.mb_release_group_id !== b.mb_release_group_id);
+
 const norm = (s) => (s || '').trim().toLowerCase();
 
 function ensureTables(db) {
@@ -58,6 +61,7 @@ function mergeDuplicateAlbums(db) {
     const [keep, ...dupes] = group;
 
     for (const dupe of dupes) {
+      if (differentReleases(keep, dupe)) continue;
       mergeAlbumInto(db, db.prepare('SELECT * FROM albums WHERE id = ?').get(keep.id), dupe);
       merged++;
     }
@@ -147,7 +151,7 @@ function mergeSplitAlbums(db) {
     || (a.mb_release_id && a.mb_release_id === b.mb_release_id);
   const sameMainArtist = (a, b) => !!(a.artist_name && b.artist_name && commonMainArtist([a.artist_name, b.artist_name], known));
   const relatedArtists = (a, b) => !a.artist_name || !b.artist_name || !!sharedParticipant([a.artist_name, b.artist_name]);
-  const belongTogether = (a, b) => sameMainArtist(a, b) || sameRelease(a, b) || (sameAlbumFolder(a, b) && relatedArtists(a, b));
+  const belongTogether = (a, b) => !differentReleases(a, b) && (sameMainArtist(a, b) || sameRelease(a, b) || (sameAlbumFolder(a, b) && relatedArtists(a, b)));
 
   let merged = 0;
   for (const group of groups) {
@@ -317,4 +321,4 @@ function releaseIgnoredFiles(db, songId) {
   db.prepare('DELETE FROM song_aliases WHERE new_id = ?').run(songId);
 }
 
-module.exports = { dedupeLibrary, findDuplicateSong, resolveSongAlias, getIgnoredFiles, ignoreFile, releaseIgnoredFiles };
+module.exports = { mergeAlbumInto, dedupeLibrary, findDuplicateSong, resolveSongAlias, getIgnoredFiles, ignoreFile, releaseIgnoredFiles };

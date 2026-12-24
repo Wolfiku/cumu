@@ -6,7 +6,8 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "nodemon src/server.js",
-    "setup": "node src/setup.js"
+    "setup": "node src/setup.js",
+    "test": "node --test test/matching.test.js"
   },
   "dependencies": {
     "express": "^4.18.2",

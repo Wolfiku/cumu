@@ -18,6 +18,7 @@ const CumuAdmin = (function() {
           <button class="font-body-lg text-body-lg pb-sm text-text-muted hover:text-on-surface transition-colors whitespace-nowrap" data-tab="songs" onclick="CumuAdmin.switchTab('songs')">Songs</button>
           <button class="font-body-lg text-body-lg pb-sm text-text-muted hover:text-on-surface transition-colors whitespace-nowrap" data-tab="albums" onclick="CumuAdmin.switchTab('albums')">Albums</button>
           <button class="font-body-lg text-body-lg pb-sm text-text-muted hover:text-on-surface transition-colors whitespace-nowrap" data-tab="scan" onclick="CumuAdmin.switchTab('scan')">Scan Library</button>
+          <button class="font-body-lg text-body-lg pb-sm text-text-muted hover:text-on-surface transition-colors whitespace-nowrap" data-tab="matching" onclick="CumuAdmin.switchTab('matching')">Zuordnung</button>
           <button class="font-body-lg text-body-lg pb-sm text-text-muted hover:text-on-surface transition-colors whitespace-nowrap" data-tab="users" onclick="CumuAdmin.switchTab('users')">Users</button>
           <button class="font-body-lg text-body-lg pb-sm text-text-muted hover:text-on-surface transition-colors whitespace-nowrap" data-tab="oauth" onclick="CumuAdmin.switchTab('oauth')">OAuth Clients</button>
           <button class="font-body-lg text-body-lg pb-sm text-text-muted hover:text-on-surface transition-colors whitespace-nowrap" data-tab="podcasts" onclick="CumuAdmin.switchTab('podcasts')">Podcasts</button>
@@ -54,6 +55,7 @@ const CumuAdmin = (function() {
     else if (tabName === 'songs')  renderSongsTab(content);
     else if (tabName === 'albums') renderAlbumsTab(content);
     else if (tabName === 'scan')   renderScanTab(content);
+    else if (tabName === 'matching') CumuMatching.render(content);
     else if (tabName === 'users')  renderUsersTab(content);
     else if (tabName === 'oauth')  renderOAuthTab(content);
     else if (tabName === 'podcasts') renderPodcastsTab(content);
@@ -1022,7 +1024,7 @@ const CumuAdmin = (function() {
       <!-- Card 2: Auto-Lookup Trigger -->
       <section class="flex flex-col gap-md border border-border-subtle rounded-xl p-lg bg-surface-bright/40">
         <h3 class="font-title-sm text-title-sm text-on-surface font-bold">Automatic Metadata Search (Auto-Lookup)</h3>
-        <p class="font-body-sm text-body-sm text-text-muted">Enables background metadata lookup (MusicBrainz -> AI fallback) for new uploads and library scans.</p>
+        <p class="font-body-sm text-body-sm text-text-muted">Recognizes new uploads and scanned songs (sound, then MusicBrainz). The AI only makes suggestions for songs nothing else recognizes; they appear under “Zuordnung”.</p>
 
         <div class="flex justify-between items-center p-md rounded-lg hover:bg-surface-bright transition-colors">
           <div class="flex flex-col gap-xs">
@@ -1037,10 +1039,9 @@ const CumuAdmin = (function() {
         </div>
 
         <div class="mt-md px-md flex flex-col gap-sm">
-          <button type="button" id="triggerLibraryLookupBtn" class="px-md py-sm bg-primary text-on-primary font-body-sm text-body-sm rounded-lg hover:scale-105 active:scale-95 transition-all font-bold w-fit">
-            Start Auto-Lookup for entire library now
+          <button type="button" onclick="CumuAdmin.switchTab('matching')" class="px-md py-sm bg-primary text-on-primary font-body-sm text-body-sm rounded-lg hover:scale-105 active:scale-95 transition-all font-bold w-fit">
+            Ganze Bibliothek neu zuordnen…
           </button>
-          <div id="triggerStatusMsg" class="font-body-sm text-body-sm text-text-muted"></div>
         </div>
       </section>
 
@@ -1187,20 +1188,6 @@ const CumuAdmin = (function() {
         fanartMsg('Suche gestartet.', 'ok');
         showFanartStatus();
       } catch (err) { fanartMsg(`Fehler: ${err.message}`, 'error'); }
-    });
-
-    // Trigger library lookup
-    document.getElementById('triggerLibraryLookupBtn').addEventListener('click', async () => {
-      const statusEl = document.getElementById('triggerStatusMsg');
-      statusEl.innerHTML = 'Starting Auto-Lookup...';
-      try {
-        const res = await CumuApi.post('/admin/lookup/trigger', {});
-        statusEl.innerHTML = `${res.message || 'Auto-Lookup started.'}`;
-        statusEl.className = 'font-body-sm text-body-sm text-green-600 font-bold';
-      } catch (err) {
-        statusEl.innerHTML = `Error: ${err.message}`;
-        statusEl.className = 'font-body-sm text-body-sm text-red-500 font-bold';
-      }
     });
   }
 

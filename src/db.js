@@ -272,6 +272,10 @@ function initDB() {
     db.prepare("UPDATE user_state SET theme = 'standard'").run();
   } catch {}
 
+  // Several artists per song, and what songs were recognized as
+  require('./services/songArtists').initSongArtists(db);
+  require('./services/autoLookup').initMatches(db);
+
   cleanupOrphanedAlbums(db);
   mergeDuplicateArtists(db);
 
@@ -313,6 +317,8 @@ function mergeDuplicateArtists(db) {
 
         db.prepare('UPDATE songs SET artist_id = ? WHERE artist_id = ?').run(primary.id, duplicateId);
         db.prepare('UPDATE albums SET artist_id = ? WHERE artist_id = ?').run(primary.id, duplicateId);
+        db.prepare('UPDATE OR IGNORE song_artists SET artist_id = ? WHERE artist_id = ?').run(primary.id, duplicateId);
+        db.prepare('UPDATE library SET artist_id = ? WHERE artist_id = ?').run(primary.id, duplicateId);
         db.prepare('DELETE FROM artists WHERE id = ?').run(duplicateId);
         console.log(`[cumu] Merged duplicate artist "${artist.name}" (${duplicateId}) into primary (${primary.id})`);
       }

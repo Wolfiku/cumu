@@ -48,6 +48,9 @@ curl -fsSL https://raw.githubusercontent.com/Wolfiku/cumu/main/scripts/install.s
 [+] Login Brute-Force Protection — failed logins are rate-limited per account and IP
 [+] Multi-Format Audio           — MP3, FLAC, M4A, AAC, WAV, OGG, OPUS, ALAC support
 [+] Embedded Artwork Extraction  — auto-extracts ID3 album covers or upload custom JPG/PNG
+[+] Song Recognition             — songs are recognized by their sound (Chromaprint/AcoustID) and MusicBrainz, whole albums at a time
+[+] Several Artists per Song     — main artist and guests are artists of their own, never one combined name
+[+] Review Instead of Guessing   — uncertain songs are listed for the admin; re-matching a library shows a preview first
 [+] Automatic Album Covers       — missing covers from MusicBrainz / Cover Art Archive, stored once in their own folder
 [+] Artist Pictures (fanart.tv)  — artist picture and banner from fanart.tv, cached on the server; your own personal key optional (admin → AI & Metadaten)
 [+] Audio Seeking & Range Stream — HTTP Range requests for instant scrubbing
@@ -77,6 +80,8 @@ Customize runtime settings via `.env` or environment variables:
 | `MUSIC_PATH` | `./music` | Path to host music storage folder |
 | `MAX_STORAGE_GB` | `50` | Maximum library storage quota in GB |
 | `DB_PATH` | `./data/cumu.db` | Path to SQLite database file |
+| `ACOUSTID_API_KEY` | *(empty)* | AcoustID **application** key ([register for free](https://acoustid.org/new-application)) to recognize songs by sound; can also be entered under admin → Zuordnung. Needs `fpcalc` (package `libchromaprint-tools` / `chromaprint`), which the installer sets up |
+| `MUSICBRAINZ_URL` | `https://musicbrainz.org` | Another MusicBrainz server, e.g. your own mirror |
 
 ---
 

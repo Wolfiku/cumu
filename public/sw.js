@@ -3,7 +3,7 @@
  * Service Worker for Cumu Web - App Shell & Offline Caching
  */
 
-const CACHE_NAME = 'cumu-app-shell-v22';
+const CACHE_NAME = 'cumu-app-shell-v23';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
@@ -19,6 +19,7 @@ const ASSETS_TO_CACHE = [
   '/js/scan-status.js',
   '/js/path-check.js',
   '/js/covers.js',
+  '/js/admin-matching.js',
   '/js/admin.js',
   '/js/mobile.js',
 ];

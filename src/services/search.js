@@ -226,7 +226,7 @@ function searchLibrary(db, q, userId, opts = {}) {
 
   // Songs (score on light rows, load full rows only for the hits)
   const songRows = db.prepare(`
-    SELECT s.id, s.title, s.play_count, ar.name as artist_name, al.title as album_title
+    SELECT s.id, s.title, s.play_count, COALESCE(s.artist_credit, ar.name) as artist_name, al.title as album_title
     FROM songs s
     LEFT JOIN albums al ON al.id = s.album_id
     LEFT JOIN artists ar ON ar.id = s.artist_id
@@ -285,10 +285,10 @@ function searchLibrary(db, q, userId, opts = {}) {
       FROM songs s
       LEFT JOIN albums al ON al.id = s.album_id
       LEFT JOIN artists ar ON ar.id = s.artist_id
-      WHERE s.artist_id = ? AND COALESCE(s.is_audiobook, 0) = 0
+      WHERE (s.artist_id = ? OR s.id IN (SELECT song_id FROM song_artists WHERE artist_id = ?)) AND COALESCE(s.is_audiobook, 0) = 0
       ORDER BY s.play_count DESC, s.created_at DESC
       LIMIT 4
-    `).all(out.topResult.item.id);
+    `).all(out.topResult.item.id, out.topResult.item.id);
   }
 
   return out;

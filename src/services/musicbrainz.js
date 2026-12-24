@@ -6,16 +6,22 @@
 
 'use strict';
 
+const http = require('http');
 const https = require('https');
 
-const USER_AGENT = 'cumu/0.2.0 ( https://github.com/Wolfiku/cumu )';
+// Another MusicBrainz server can answer instead (MUSICBRAINZ_URL), e.g. a
+// mirror. Everything cumu asks MusicBrainz goes through this file.
+const DEFAULT_URL = 'https://musicbrainz.org';
+const BASE_URL = String(process.env.MUSICBRAINZ_URL || DEFAULT_URL).replace(/\/+$/, '');
+
+const USER_AGENT = 'cumu/' + require('../../package.json').version + ' ( https://github.com/Wolfiku/cumu )';
 let lastRequestTime = 0;
 
 /**
  * MusicBrainz allows about one request per second. Requests are queued so that
  * concurrent lookups (scan, uploads, manual lookups) keep the spacing too.
  */
-const MIN_REQUEST_GAP_MS = 1100;
+const MIN_REQUEST_GAP_MS = BASE_URL === DEFAULT_URL ? 1100 : 20;
 let requestQueue = Promise.resolve();
 
 function enforceRateLimit() {
@@ -45,6 +51,7 @@ function requestJson(urlStr) {
     const url = new URL(urlStr);
     const options = {
       hostname: url.hostname,
+      port: url.port || undefined,
       path: url.pathname + url.search,
       headers: {
         'User-Agent': USER_AGENT,
@@ -52,7 +59,7 @@ function requestJson(urlStr) {
       },
       timeout: 15000
     };
-    const req = https.get(options, (res) => {
+    const req = (url.protocol === 'http:' ? http : https).get(options, (res) => {
       let data = '';
       res.on('data', chunk => data += chunk);
       res.on('end', () => {
@@ -66,7 +73,7 @@ function requestJson(urlStr) {
   });
 }
 
-const RETRY_DELAYS_MS = [2000, 5000, 10000];
+const RETRY_DELAYS_MS = [2000, 5000, 10000, 20000];
 
 /**
  * Rate-limited GET with retries. Returns the parsed body, or null when
@@ -92,17 +99,6 @@ async function fetchJson(urlStr) {
   }
 }
 
-/**
- * Capitalizes genre nicely (e.g. "hip hop" -> "Hip Hop").
- */
-function formatGenre(genreStr) {
-  if (!genreStr) return null;
-  return genreStr
-    .split(/\s+/)
-    .map(w => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
-    .join(' ');
-}
-
 // ── Match verification ───────────────────────────────────────────────────────
 // The search returns covers, remixes and parodies next to the original, often
 // with a high score. A result is only used when title and artist agree with the
@@ -114,12 +110,17 @@ const MAX_DURATION_DIFF_S = 7;
 // Lowercase, without accents, bracketed suffixes ("(Remastered)", "[Live]"),
 // featured artists and punctuation
 function normalizeName(str) {
-  return String(str || '')
+  const plain = String(str || '')
     .normalize('NFKD').replace(/\p{M}/gu, '')
-    .toLowerCase()
-    .replace(/\s*[\(\[][^\)\]]*[\)\]]/g, ' ')
+    .toLowerCase().replace(/ß/g, 'ss')
+    .replace(/\b(pt|teil)\b\.?(?=\s*(\d|[ivx]+\b))/g, 'part');
+  // "(Part 2)" is a different song than "(Part 1)", so that stays
+  const unbracketed = plain.replace(/\s*[\(\[]([^\)\]]*)[\)\]]/g, (all, inner) => (/\b(part|vol|volume)\b/.test(inner) ? ` ${inner} ` : ' '));
+  return (unbracketed.trim() ? unbracketed : plain) // a title may be all brackets
     .replace(/\s+(feat\.?|ft\.?|featuring)\s.*$/, ' ')
-    .replace(/&/g, ' and ')
+    // Shops append the version: "Song - Remastered 2011", "Song - Radio Edit"
+    .replace(/\s+[-–—]\s+[^-–—]*\b(remaster(ed)?|radio edit|(single|album|radio|original|mono|stereo) (version|mix|edit)|bonus track|live)\b.*$/, ' ')
+    .replace(/&|\bund\b/g, ' and ')
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .replace(/^the\s+/, '')
     .trim();
@@ -145,13 +146,13 @@ function sameName(a, b) {
   const nb = normalizeName(b);
   if (!na || !nb) return false;
   if (na === nb) return true;
+  // "Bravo Hits 86" is not a typo of "Bravo Hits 87"
+  if (na.replace(/\D+/g, ' ').trim() !== nb.replace(/\D+/g, ' ').trim()) return false;
   return levenshtein(na, nb) / Math.max(na.length, nb.length) <= 0.1;
 }
 
 function artistMatches(rec, artist) {
-  const credits = rec['artist-credit'] || [];
-  const full = credits.map(c => (c.name || c.artist?.name || '') + (c.joinphrase || '')).join('');
-  return sameName(full, artist) || credits.some(c => sameName(c.name || c.artist?.name, artist));
+  return creditsMatch(parseCredits(rec['artist-credit']), artist);
 }
 
 // When the song's length is known, the recording must have a matching one
@@ -173,31 +174,20 @@ function versionMarkers(str) {
   return VERSION_MARKERS.filter(m => text.includes(` ${m} `));
 }
 
-function isSameVersion(rec, title) {
+function isSameVersion(rec, title, album = null, duration = 0) {
   const own = new Set(versionMarkers(title));
+  // Songs of a live album often don't say "live" in their own title
+  if (versionMarkers(album).includes('live')) own.add('live');
   const theirs = new Set(versionMarkers(`${rec.title} ${rec.disambiguation || ''}`));
   // Recordings released only live or as bootleg are live performances
   const releases = rec.releases || [];
   if (releases.length && releases.every(rel =>
     (rel['release-group']?.['secondary-types'] || []).includes('Live') || rel.status === 'Bootleg')) theirs.add('live');
-  return own.size === theirs.size && [...own].every(m => theirs.has(m));
-}
-
-// Among the accepted recordings: the exact title first (so "Du hast" beats
-// "Du hast (English version)"), then one on a studio album, then the oldest
-function plainTitle(str) {
-  return String(str || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
-}
-function recordingRank(rec, title) {
-  return [
-    plainTitle(rec.title) === plainTitle(title) ? 0 : 1,
-    (rec.releases || []).some(isStudioAlbum) ? 0 : 1,
-    rec['first-release-date'] || '9999',
-  ];
-}
-function compareRank(a, b, title) {
-  const ra = recordingRank(a, title), rb = recordingRank(b, title);
-  return ra[0] - rb[0] || ra[1] - rb[1] || ra[2].localeCompare(rb[2]);
+  const diff = [...own, ...theirs].filter(m => own.has(m) !== theirs.has(m));
+  // "Radio Edit" / "Original Mix" often only stands in one of them; the exact
+  // same length then tells that it is the same take
+  const sameLength = duration && rec.length && Math.abs(rec.length / 1000 - duration) <= 3;
+  return diff.every(m => sameLength && ['edit', 'mix'].includes(m));
 }
 
 function isStudioAlbum(rel) {
@@ -205,88 +195,138 @@ function isStudioAlbum(rel) {
   return rel.status === 'Official' && group['primary-type'] === 'Album' && !(group['secondary-types'] || []).length;
 }
 
-// The album a song belongs to: the earliest official studio album. Search
-// results often list only compilations or singles for a recording; those are
-// not used, the album then stays as it is.
-function pickRelease(releases) {
-  return (releases || []).filter(isStudioAlbum)
-    .sort((a, b) => String(a.date || '9999').localeCompare(String(b.date || '9999')))[0] || null;
+function plainTitle(str) {
+  return String(str || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+// ── Artist credits ───────────────────────────────────────────────────────────
+// MusicBrainz names every artist of a song or album on its own:
+// [{ name: 'Adel Tawil', join: ' feat. ' }, { name: 'Matisyahu', join: '' }].
+// The first one is the main artist.
+
+const LATIN = /\p{Script=Latin}/u;
+
+function parseCredits(artistCredit) {
+  return (artistCredit || []).filter(c => c.name || c.artist?.name).map(c => {
+    const credited = c.name || c.artist.name;
+    const official = c.artist?.name || credited;
+    return {
+      // One name per artist ("Prince" also where credited as "The Artist"),
+      // except when the official one is in another script than the credit
+      name: LATIN.test(credited) && !LATIN.test(official) ? credited : official,
+      credited, mbid: c.artist?.id || null, join: c.joinphrase || '',
+    };
+  });
+}
+
+/** The credit as one text: "Adel Tawil feat. Matisyahu" */
+function creditText(credits) {
+  return (credits || []).map((c, i) => (c.credited || c.name) + (i < credits.length - 1 ? (c.join || ', ') : '')).join('').trim();
 }
 
 /**
- * Searches MusicBrainz for recording metadata.
- * Without an artist, "Artist - Title" in the title (typical for untagged files
- * named after the song) is split up; without any artist no match is returned,
- * since it could not be verified.
- * @param {string} title
- * @param {string} artist
- * @param {string} album
- * @param {number} duration  song length in seconds (0 = unknown)
- * @returns {Promise<Object|null>}
+ * Does the credit name the artist of a file's tag? The tag may hold the full
+ * credit, one of the artists, or the main artist among others in any
+ * spelling ("Adel Tawil & Matisyahu").
  */
-async function searchMusicBrainz(title, artist = '', album = '', duration = 0) {
-  if (!artist && title) {
-    const parts = String(title).split(/\s+[-–—]\s+/);
-    if (parts.length === 2 && parts[0].trim() && parts[1].trim()) {
-      artist = parts[0].trim();
-      title = parts[1].trim();
+function creditsMatch(credits, artist) {
+  if (!artist || !credits?.length) return false;
+  if (sameName(creditText(credits), artist)) return true;
+  if (credits.some(c => sameName(c.name, artist) || sameName(c.credited, artist))) return true;
+  // Without cutting off "feat. ...": the guest may be the one that is named
+  const words = ` ${normalizeName(String(artist).replace(/\b(feat|ft|featuring)\b\.?/gi, ','))} `;
+  return [credits[0].name, credits[0].credited].some(n => {
+    const main = normalizeName(n);
+    return main.length >= 3 && words.includes(` ${main} `);
+  });
+}
+
+// ── Recordings ───────────────────────────────────────────────────────────────
+
+const RECORDING_INC = 'artist-credits+releases+release-groups+media+isrcs+genres+tags';
+const LINKED_LIMIT = 25; // MusicBrainz lists at most 25 releases with a recording
+
+function genreNames(...sources) {
+  const names = [];
+  for (const src of sources) {
+    for (const list of [src?.genres, src?.tags]) {
+      for (const g of [...(list || [])].sort((a, b) => (b.count || 0) - (a.count || 0))) if (!names.includes(g.name)) names.push(g.name);
     }
   }
+  return names;
+}
 
-  const cleanTitle = cleanQueryTerm(title);
-  const cleanArtist = cleanQueryTerm(artist);
-
-  if (!cleanTitle || !cleanArtist) return null;
-
-  const findMatch = (data) => (data?.recordings || [])
-    .filter(rec => sameName(rec.title, title) && artistMatches(rec, artist)
-      && durationMatches(rec, duration) && isSameVersion(rec, title))
-    .sort((a, b) => compareRank(a, b, title))[0];
-
-  let query = `recording:"${cleanTitle}" AND artist:"${cleanArtist}"`;
-  let rec = findMatch(await fetchJson(`https://musicbrainz.org/ws/2/recording?query=${encodeURIComponent(query)}&fmt=json&limit=50`));
-
-  // Tags often differ slightly from MusicBrainz spelling: retry without quotes
-  if (!rec) {
-    query = `recording:(${cleanTitle}) AND artist:(${cleanArtist})`;
-    rec = findMatch(await fetchJson(`https://musicbrainz.org/ws/2/recording?query=${encodeURIComponent(query)}&fmt=json&limit=50`));
-  }
-
-  if (!rec) return null;
-
-  const credits = rec['artist-credit'] || [];
-  const artistCredit = credits.map(c => (c.name || c.artist?.name || '') + (c.joinphrase || '')).join('') || artist || null;
-  const release = pickRelease(rec.releases);
-  const albumTitle = release?.title || album || null;
-
-  let rawGenre = null;
-  if (rec.genres && rec.genres.length > 0) {
-    rawGenre = rec.genres[0].name;
-  } else if (rec.tags && rec.tags.length > 0) {
-    // Pick tag with highest count
-    const sortedTags = [...rec.tags].sort((a, b) => (b.count || 0) - (a.count || 0));
-    rawGenre = sortedTags[0].name;
-  }
-
-  const genre = formatGenre(rawGenre);
-  const trackNumber = release?.media?.[0]?.track?.[0]?.number ? parseInt(release.media[0].track[0].number, 10) : null;
-
+function toRelease(rel) {
+  const group = rel['release-group'] || {};
   return {
-    // MusicBrainz names live takes etc. in the disambiguation, not the title:
-    // keep "(Live)" and the like from the song's own title then
-    title: versionMarkers(title).some(m => !versionMarkers(rec.title).includes(m)) ? title : (rec.title || title),
-    artist: artistCredit,
-    album: albumTitle,
-    // No year: remasters are separate recordings with their own (later) date,
-    // so a text search can't tell the original year. The song keeps its own.
-    year: null,
-    genre: genre,
-    track_number: isNaN(trackNumber) ? null : trackNumber,
-    score: rec.score || 0,
-    mbid: rec.id,
-    // The release the album title came from; used to fetch the album cover
-    release: release ? { id: release.id, groupId: release['release-group']?.id || null, title: release.title } : null
+    id: rel.id, title: rel.title, status: rel.status || null, date: rel.date || null,
+    groupId: group.id || null, primary: group['primary-type'] || null, secondary: group['secondary-types'] || [],
+    firstDate: group['first-release-date'] || null,
+    credits: parseCredits(rel['artist-credit']),
+    // Number of tracks on the medium that holds the song, and its place there
+    tracks: (rel.media || []).flatMap(m => (m.tracks || []).map(t => ({ disc: m.position || 1, no: t.position || null, of: m['track-count'] || null }))),
   };
+}
+
+function toRecording(rec) {
+  return {
+    id: rec.id, title: rec.title, disambiguation: rec.disambiguation || '',
+    duration: rec.length ? rec.length / 1000 : null,
+    credits: parseCredits(rec['artist-credit']), isrcs: rec.isrcs || [],
+    genres: genreNames(rec, ...(rec.releases || []).slice(0, 5).map(r => r['release-group']), rec['artist-credit']?.[0]?.artist).slice(0, 12),
+    releases: (rec.releases || []).map(toRelease),
+  };
+}
+
+/** A recording with everything cumu needs (credits, releases), or null. */
+async function getRecording(id) {
+  if (!/^[0-9a-f-]{36}$/i.test(String(id || ''))) return null;
+  const rec = await fetchJson(`${BASE_URL}/ws/2/recording/${id}?inc=${RECORDING_INC}&fmt=json`);
+  if (!rec?.id) return null;
+  const out = toRecording(rec);
+  if (out.releases.length >= LINKED_LIMIT) {
+    const more = await fetchJson(`${BASE_URL}/ws/2/release?recording=${rec.id}&inc=artist-credits+release-groups&limit=100&fmt=json`);
+    const have = new Set(out.releases.map(r => r.id));
+    for (const rel of more?.releases || []) if (!have.has(rel.id)) out.releases.push(toRelease(rel));
+  }
+  return out;
+}
+
+/** Recordings with this ISRC (the number shops give each recording). */
+async function getRecordingsByIsrc(isrc) {
+  const code = String(isrc || '').replace(/[^a-z0-9]/gi, '').toUpperCase();
+  if (!/^[A-Z]{2}[A-Z0-9]{3}\d{7}$/.test(code)) return [];
+  const body = await fetchJson(`${BASE_URL}/ws/2/isrc/${code}?inc=artist-credits&fmt=json`);
+  return (body?.recordings || []).map(toRecording);
+}
+
+/**
+ * Recordings whose title, artist, version and (when known) length agree with
+ * the song, best first. `album` prefers recordings released on it.
+ */
+async function findRecordings({ title, artist, album = null, duration = 0 }) {
+  const cleanTitle = cleanQueryTerm(String(title || '').replace(/\s*[\(\[][^\)\]]*[\)\]]/g, ' ')) || cleanQueryTerm(title);
+  const cleanArtist = cleanQueryTerm(String(artist || '').replace(/\s+(feat\.?|ft\.?|featuring)\s.*$/i, ''));
+  if (!cleanTitle || !cleanArtist) return [];
+
+  const onAlbum = rec => (album && (rec.releases || []).some(r => sameName(r.title, album)) ? 0 : 1);
+  const rank = rec => [
+    onAlbum(rec),
+    plainTitle(rec.title) === plainTitle(title) ? 0 : 1,
+    (rec.releases || []).some(isStudioAlbum) ? 0 : 1,
+    rec['first-release-date'] || '9999',
+  ];
+  const matches = data => (data?.recordings || [])
+    .filter(rec => sameName(rec.title, title) && creditsMatch(parseCredits(rec['artist-credit']), artist)
+      && durationMatches(rec, duration) && isSameVersion(rec, title, album, duration))
+    .map(rec => ({ rec, rank: rank(rec) }))
+    .sort((a, b) => a.rank[0] - b.rank[0] || a.rank[1] - b.rank[1] || a.rank[2] - b.rank[2] || a.rank[3].localeCompare(b.rank[3]))
+    .map(m => toRecording(m.rec));
+
+  const search = q => fetchJson(`${BASE_URL}/ws/2/recording?query=${encodeURIComponent(q)}&fmt=json&limit=50`);
+  const found = matches(await search(`recording:"${cleanTitle}" AND artist:"${cleanArtist}"`));
+  // Tags often differ slightly from MusicBrainz spelling: retry without quotes
+  return found.length ? found : matches(await search(`recording:(${cleanTitle}) AND artist:(${cleanArtist})`));
 }
 
 // Studio albums first, then EPs/singles, then everything else; oldest first
@@ -316,7 +356,7 @@ async function searchReleaseGroup(albumTitle, artist) {
       return ra[0] - rb[0] || ra[1].localeCompare(rb[1]);
     })[0];
 
-  const url = q => `https://musicbrainz.org/ws/2/release-group?query=${encodeURIComponent(q)}&fmt=json&limit=25`;
+  const url = q => `${BASE_URL}/ws/2/release-group?query=${encodeURIComponent(q)}&fmt=json&limit=25`;
   let rg = findMatch(await fetchJson(url(`releasegroup:"${cleanTitle}" AND artist:"${cleanArtist}"`)));
   if (!rg) rg = findMatch(await fetchJson(url(`releasegroup:(${cleanTitle}) AND artist:(${cleanArtist})`)));
   return rg ? { id: rg.id, title: rg.title } : null;
@@ -329,7 +369,7 @@ async function searchReleaseGroup(albumTitle, artist) {
 async function searchArtist(name) {
   const term = cleanQueryTerm(name);
   if (!term) return null;
-  const url = `https://musicbrainz.org/ws/2/artist/?query=${encodeURIComponent(`artist:"${term}"`)}&fmt=json&limit=10`;
+  const url = `${BASE_URL}/ws/2/artist/?query=${encodeURIComponent(`artist:"${term}"`)}&fmt=json&limit=10`;
   const body = await fetchJson(url);
   const artists = (body?.artists || []).filter(a => Number(a.score) >= 85 && sameName(a.name, name));
   if (!artists.length) return null;
@@ -338,4 +378,8 @@ async function searchArtist(name) {
   return artists[0].id;
 }
 
-module.exports = { searchMusicBrainz, searchReleaseGroup, searchArtist, sameName };
+module.exports = {
+  RETRY_DELAYS_MS,
+  getRecording, getRecordingsByIsrc, findRecordings, searchReleaseGroup, searchArtist,
+  sameName, normalizeName, versionMarkers, creditsMatch, creditText,
+};

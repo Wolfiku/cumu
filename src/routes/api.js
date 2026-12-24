@@ -10,6 +10,7 @@ const path = require('path');
 const express = require('express');
 const { v4: uuidv4 } = require('uuid');
 const { getDB, getConfig, getOrCreateArtist } = require('../db');
+const { applyArtistInput, cleanupOrphanedArtists } = require('../services/songArtists');
 const { cleanupOrphanedAlbums, resolveEditedSongAlbum } = require('../services/albums');
 const { resolveSongAlias } = require('../services/dedupe');
 const { requireAuth, requireAdmin } = require('../middleware/auth');
@@ -399,7 +400,7 @@ const handleSongUpdate = (req, res) => {
     if (!song) return res.status(404).json({ error: 'Song not found' });
 
     let artistId = song.artist_id;
-    if (artist !== undefined) artistId = artist ? getOrCreateArtist(db, artist) : null;
+    if (artist !== undefined) artistId = applyArtistInput(db, song, artist);
     let albumId = song.album_id;
     if (album !== undefined) albumId = album ? resolveEditedSongAlbum(db, song, album, artistId, { year, genre }) : null;
 
@@ -411,7 +412,8 @@ const handleSongUpdate = (req, res) => {
           genre=COALESCE(?,genre), 
           year=COALESCE(?,year), 
           track_number=COALESCE(?,track_number), 
-          is_audiobook=COALESCE(?,is_audiobook) 
+          is_audiobook=COALESCE(?,is_audiobook),
+          is_user_edited=1
       WHERE id=?
     `).run(
       title || null, 
@@ -424,6 +426,7 @@ const handleSongUpdate = (req, res) => {
       req.params.id
     );
     cleanupOrphanedAlbums(db);
+    cleanupOrphanedArtists(db);
 
     const updated = db.prepare(`
       SELECT s.*, al.title as album_title, al.cover, ar.name as artist_name 
@@ -465,7 +468,7 @@ router.get('/albums/:id', requireAuth, (req, res) => {
     FROM songs s
     LEFT JOIN albums al ON al.id = s.album_id
     LEFT JOIN artists ar ON ar.id = s.artist_id
-    WHERE s.album_id = ? ORDER BY s.track_number ASC
+    WHERE s.album_id = ? ORDER BY COALESCE(s.disc_number, 1) ASC, s.track_number ASC
   `).all(req.params.id);
   res.json({ ...album, songs });
 });
@@ -479,7 +482,7 @@ router.put('/albums/:id', requireAuth, (req, res) => {
 
     let artistId = album.artist_id;
     if (artist !== undefined) artistId = artist ? getOrCreateArtist(db, artist) : null;
-    db.prepare('UPDATE albums SET title=COALESCE(?,title), artist_id=?, year=COALESCE(?,year), genre=COALESCE(?,genre) WHERE id=?')
+    db.prepare('UPDATE albums SET title=COALESCE(?,title), artist_id=?, year=COALESCE(?,year), genre=COALESCE(?,genre), is_user_edited=1 WHERE id=?')
       .run(title || null, artistId, year || null, genre || null, req.params.id);
 
     if (is_audiobook != null) {
@@ -495,7 +498,11 @@ router.put('/albums/:id', requireAuth, (req, res) => {
 // ── Artists ────────────────────────────────────────────────────────────────
 router.get('/artists', requireAuth, (req, res) => {
   const db = getDB();
-  const artists = db.prepare(`SELECT ar.*, (SELECT COUNT(*) FROM songs s WHERE s.artist_id=ar.id) as song_count, (SELECT COUNT(*) FROM albums al WHERE al.artist_id=ar.id) as album_count FROM artists ar ORDER BY ar.name`).all();
+  const artists = db.prepare(`SELECT ar.*, (SELECT COUNT(*) FROM songs s WHERE s.artist_id=ar.id) as song_count, (SELECT COUNT(*) FROM albums al WHERE al.artist_id=ar.id) as album_count FROM artists ar
+    -- Guests of single songs have a page, but don't fill the list
+    WHERE NOT EXISTS (SELECT 1 FROM song_artists sa WHERE sa.artist_id = ar.id)
+      OR EXISTS (SELECT 1 FROM songs s WHERE s.artist_id = ar.id) OR EXISTS (SELECT 1 FROM albums al WHERE al.artist_id = ar.id)
+    ORDER BY ar.name`).all();
   res.json(artists);
 });
 
@@ -506,11 +513,13 @@ router.get('/artists/:id', requireAuth, (req, res) => {
   // Music only; the artist's audiobooks come as their own list
   const albums = db.prepare(`SELECT * FROM albums WHERE artist_id=? AND COALESCE(is_audiobook,0)=0 ORDER BY year DESC`).all(req.params.id);
   // Songs carry the artist name and album cover like every other list
-  const songs  = db.prepare(`SELECT s.*, al.title as album_title, COALESCE(al.cover, s.cover) as cover, ar.name as artist_name FROM songs s LEFT JOIN albums al ON al.id=s.album_id LEFT JOIN artists ar ON ar.id=s.artist_id WHERE s.artist_id=? AND ${musicOnly('s')} ORDER BY s.created_at DESC`).all(req.params.id);
+  const songs  = db.prepare(`SELECT s.*, al.title as album_title, COALESCE(al.cover, s.cover) as cover, ar.name as artist_name FROM songs s LEFT JOIN albums al ON al.id=s.album_id LEFT JOIN artists ar ON ar.id=s.artist_id WHERE (s.artist_id=? OR s.id IN (SELECT song_id FROM song_artists WHERE artist_id=?)) AND ${musicOnly('s')} ORDER BY (s.artist_id=?) DESC, s.created_at DESC`).all(req.params.id, req.params.id, req.params.id);
+  // Albums of others with a song this artist takes part in
+  const appearsOn = db.prepare(`SELECT DISTINCT al.*, ar.name as artist_name FROM song_artists sa JOIN songs s ON s.id=sa.song_id JOIN albums al ON al.id=s.album_id LEFT JOIN artists ar ON ar.id=al.artist_id WHERE sa.artist_id=? AND al.artist_id IS NOT ? AND COALESCE(al.is_audiobook,0)=0 ORDER BY al.year DESC`).all(req.params.id, req.params.id);
   const books = audiobooks.listBooks(db, req.user.id).filter(b => b.artist_id === req.params.id);
   // No pictures yet: fanart.tv is asked in the background (next visit shows them)
   if (songs.length) artistArt.request(db, artist);
-  res.json({ ...artist, albums, songs, audiobooks: books });
+  res.json({ ...artist, albums, appears_on: appearsOn, songs, audiobooks: books });
 });
 
 // ── Playlists ──────────────────────────────────────────────────────────────

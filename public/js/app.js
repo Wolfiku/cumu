@@ -4196,6 +4196,12 @@ function showToast(msg) {
     }
   }
 
+  /** Every artist of a song as a link to their page; the main artist comes first. */
+  function artistLinks(song, cls) {
+    const list = song.artists?.length ? song.artists : (song.artist_name ? [{ id: song.artist_id, name: song.artist_name }] : []);
+    return list.map(a => `<a class="${cls}" onclick="navigate('artist','${esc(a.id)}')">${esc(a.name)}</a>`).join(', ') || 'Unbekannter Künstler';
+  }
+
   async function renderArtist(artistId) {
     main.innerHTML = '<div class="p-margin-desktop text-center text-text-muted">Lade Künstler…</div>';
     const artist = await CumuApi.get(`/api/artists/${artistId}`);
@@ -4251,6 +4257,13 @@ function showToast(msg) {
                 <h3 class="font-title-md text-title-md text-on-surface mb-lg font-bold">Alben</h3>
                 <div class="grid grid-cols-2 gap-md">
                   ${artist.albums.map(renderAlbumCard).join('')}
+                </div>
+              </section>` : ''}
+            ${artist.appears_on?.length ? `
+              <section class="${artist.albums?.length ? 'mt-xl' : ''}">
+                <h3 class="font-title-md text-title-md text-on-surface mb-lg font-bold">Erscheint auf</h3>
+                <div class="grid grid-cols-2 gap-md">
+                  ${artist.appears_on.map(renderAlbumCard).join('')}
                 </div>
               </section>` : ''}
           </div>
@@ -4567,7 +4580,7 @@ function showToast(msg) {
             </div>
             <h1 class="text-headline-md md:text-headline-lg font-bold text-text-high-contrast truncate mb-xs">${esc(s.title)}</h1>
             <p class="text-body-lg text-text-muted mb-md truncate">
-              ${s.artist_name ? `<a class="text-text-high-contrast hover:underline cursor-pointer font-semibold" onclick="navigate('artist','${s.artist_id}')">${esc(s.artist_name)}</a>` : 'Unbekannter Künstler'}
+              ${artistLinks(s, 'text-text-high-contrast hover:underline cursor-pointer font-semibold')}
               ${s.album_title ? ` &middot; <a class="text-text-muted hover:underline cursor-pointer" onclick="navigate('album','${s.album_id}')">${esc(s.album_title)}</a>` : ''}
             </p>
 
@@ -4665,8 +4678,8 @@ function showToast(msg) {
               </div>
 
               <div class="flex flex-col gap-xs">
-                <label class="text-label-caps font-label-caps text-text-muted">Artist</label>
-                <input type="text" id="editSongArtist" value="${esc(s.artist_name || '')}" class="bg-surface-container border border-border-subtle rounded-lg px-md py-sm text-body-md text-on-surface focus:border-primary outline-none transition-colors" />
+                <label for="editSongArtist" class="text-label-caps font-label-caps text-text-muted">Artist (mehrere mit ; trennen, Hauptkünstler zuerst)</label>
+                <input type="text" id="editSongArtist" value="${esc(s.artists?.length > 1 ? s.artists.map(a => a.name).join('; ') : (s.artist_name || ''))}" class="bg-surface-container border border-border-subtle rounded-lg px-md py-sm text-body-md text-on-surface focus:border-primary outline-none transition-colors" />
               </div>
 
               <div class="flex flex-col gap-xs">
@@ -4980,7 +4993,7 @@ function showToast(msg) {
           <div class="text-center mb-lg w-full px-md">
             <h1 class="text-title-md md:text-headline-lg font-bold text-text-high-contrast truncate mb-xs">${esc(currentSong.title)}</h1>
             <h2 class="text-body-lg text-text-muted truncate">
-              ${currentSong.artist_name ? `<a class="hover:underline cursor-pointer text-text-high-contrast" onclick="navigate('artist','${currentSong.artist_id}')">${esc(currentSong.artist_name)}</a>` : 'Unbekannter Künstler'}
+              ${artistLinks(currentSong, 'hover:underline cursor-pointer text-text-high-contrast')}
               ${currentSong.album_title ? ` &middot; <a class="hover:underline cursor-pointer opacity-80" onclick="navigate('album','${currentSong.album_id}')">${esc(currentSong.album_title)}</a>` : ''}
             </h2>
             ${livePillHtml()}
@@ -6319,7 +6332,7 @@ function showToast(msg) {
   /** Light song object for the other devices (same fields as the API). */
   function songSummary(s) {
     if (!s) return null;
-    const keep = ['id', 'title', 'artist_id', 'album_id', 'artist_name', 'album_title', 'cover', 'duration', 'track_number', 'genre',
+    const keep = ['id', 'title', 'artist_id', 'album_id', 'artist_name', 'artists', 'album_title', 'cover', 'duration', 'track_number', 'genre',
       'is_audiobook', 'book_id', 'book_title', 'intro_silence_ms', 'outro_silence_ms', 'loudness_gain_db'];
     const o = {};
     for (const k of keep) if (s[k] !== undefined && s[k] !== null) o[k] = s[k];

@@ -17,14 +17,18 @@ const path    = require('path');
 const fs      = require('fs');
 const { v4: uuidv4 } = require('uuid');
 const bcrypt  = require('bcryptjs');
-const mm      = require('music-metadata');
 const { getDB, getConfig, setConfig, log, getOrCreateArtist } = require('../db');
 const { requireAuth, requireAdmin } = require('../middleware/auth');
 const { getOrCreateAlbum, cleanupOrphanedAlbums, resolveEditedSongAlbum } = require('../services/albums');
 const { dedupeLibrary, findDuplicateSong, getIgnoredFiles, ignoreFile, releaseIgnoredFiles } = require('../services/dedupe');
 const artistArt = require('../services/artistArt');
 const { testMistralKey } = require('../services/mistral');
-const { processSongLookup, triggerLibraryAutoLookup, queueSongForLookup } = require('../services/autoLookup');
+const { recognizeSong, applyMatches, processSongLookup, chooseRecording } = require('../services/autoLookup');
+const { readTags, parseFileName } = require('../services/tags');
+const { setSongArtists, artistIdForCredit, creditsFromTags, creditsFromInput, applyArtistInput, cleanupOrphanedArtists } = require('../services/songArtists');
+const acoustid = require('../services/acoustid');
+const matching = require('../services/matching');
+const rematch = require('../services/rematch');
 const covers = require('../services/coverArt');
 
 
@@ -120,28 +124,27 @@ function mimeForExt(ext) {
   return map[ext] || 'audio/mpeg';
 }
 
-async function extractMeta(filePath) {
-  try {
-    const meta = await mm.parseFile(filePath, { duration: true });
-    const c = meta.common || {};
-    return {
-      title:    c.title || path.basename(filePath, path.extname(filePath)),
-      artist:   c.artist || c.albumartist || null,
-      albumArtist: c.albumartist || c.artist || null,
-      albumArtistTag: c.albumartist || null,
-      album:    c.album || null,
-      year:     c.year || null,
-      genre:    Array.isArray(c.genre) ? c.genre[0] : (c.genre || null),
-      track:    c.track?.no || null,
-      duration: Math.round(meta.format.duration || 0),
-      codec:    meta.format.codec || null,
-      picture:  c.picture?.length ? c.picture[0] : null,
-    };
-  } catch {
-    return { unreadable: true, title: path.basename(filePath, path.extname(filePath)), artist: null, albumArtist: null, albumArtistTag: null, album: null, year: null, genre: null, track: null, duration: 0, codec: null, picture: null };
-  }
+/**
+ * Tags of a file for indexing. `name` is what the file is or was called: it
+ * stands in for a missing title ("Rammstein - Du hast.mp3").
+ */
+async function extractMeta(filePath, name = filePath) {
+  const tags = await readTags(filePath);
+  const fromName = tags.title ? {} : parseFileName(name);
+  const artist = tags.artist || fromName.artist || null;
+  return {
+    ...tags,
+    title: tags.title || fromName.title || path.basename(name, path.extname(name)),
+    artist,
+    albumArtistTag: tags.albumArtist,
+    credits: creditsFromTags({ ...tags, artist }),
+  };
 }
 
+/** The artist an album is credited to: the album artist tag, else the song's main artist. */
+function albumArtistIdFor(db, meta, mainArtistId) {
+  return meta.albumArtistTag ? artistIdForCredit(db, creditsFromTags({ artist: meta.albumArtistTag })[0]) : mainArtistId;
+}
 
 let _songColsCache = null;
 function getSongCols(db) {
@@ -158,6 +161,7 @@ function insertSong(db, fields) {
     genre: fields.genre, year: fields.year, is_audiobook: fields.is_audiobook,
     file_size: fields.file_size, cover: fields.cover, mime_type: fields.mime_type,
     is_user_edited: fields.is_user_edited, lookup_status: fields.lookup_status,
+    original_name: fields.original_name, import_group: fields.import_group, disc_number: fields.disc_number,
   };
   const usable = Object.keys(candidate).filter(k => cols.has(k));
   db.prepare(`INSERT INTO songs (${usable.join(', ')}) VALUES (${usable.map(() => '?').join(', ')})`).run(...usable.map(k => candidate[k]));
@@ -224,7 +228,6 @@ async function processUpload(req, res) {
   activeUploads++;
   try {
     const db        = getDB();
-    const cfg       = getConfig();
     const coverFile = req.files?.cover?.[0];
     const songFiles = (req.files?.files || []).filter(f => AUDIO_EXTS.includes(path.extname(f.originalname).toLowerCase()));
 
@@ -238,11 +241,17 @@ async function processUpload(req, res) {
     // Files of one upload with the same album title and no album artist tag
     // form one album (e.g. a compilation dropped in as a folder)
     const batchAlbums = new Map();
+    const importGroup = uuidv4();
+    const toRecognize = [];
     for (const file of songFiles) {
       const ext      = path.extname(file.originalname).toLowerCase();
       const filePath = file.path;
-      const meta     = await extractMeta(filePath);
+      // Browsers send UTF-8 names, multer 1 reads them as Latin-1
+      const originalName = Buffer.from(file.originalname, 'latin1').toString('utf8').includes('\ufffd')
+        ? file.originalname : Buffer.from(file.originalname, 'latin1').toString('utf8');
+      const meta     = await extractMeta(filePath, originalName);
 
+      const credits     = req.body.artist ? creditsFromInput(db, req.body.artist) : meta.credits;
       const artistName  = req.body.artist      || meta.artist;
       const albumTitle  = req.body.album       || meta.album;
       const songTitle   = req.body.title       || meta.title;
@@ -252,8 +261,8 @@ async function processUpload(req, res) {
 
       meta.genre = genreName; // override meta for getOrCreateAlbum
 
-      const artistId      = getOrCreateArtist(db, artistName);
-      const albumArtistId = req.body.artist ? artistId : getOrCreateArtist(db, meta.albumArtist || artistName);
+      const artistId      = artistIdForCredit(db, credits[0]);
+      const albumArtistId = req.body.artist ? artistId : albumArtistIdFor(db, meta, artistId);
       const batchKey      = (!req.body.artist && !meta.albumArtistTag && albumTitle) ? String(albumTitle).trim().toLowerCase() : null;
       const albumId       = (batchKey && batchAlbums.get(batchKey)) || getOrCreateAlbum(db, albumTitle, albumArtistId, meta);
       if (batchKey && albumId && !batchAlbums.has(batchKey)) batchAlbums.set(batchKey, albumId);
@@ -292,32 +301,35 @@ async function processUpload(req, res) {
         filename: file.filename, duration: meta.duration, track_number: meta.track,
         genre: genreName, year: meta.year, is_audiobook: isAudiobook,
         file_size: fileSize, cover: coverFilename, mime_type: mime,
-        is_user_edited: userProvided ? 1 : 0
+        is_user_edited: userProvided ? 1 : 0,
+        original_name: originalName, import_group: importGroup, disc_number: meta.disc,
       });
+      setSongArtists(db, songId, credits);
+      if (isLookupEnabled() && !userProvided && !isAudiobook) toRecognize.push(songId);
       pendingUploads.delete(file.filename);
 
-      // Perform lookup immediately upon uploading
-      if (cfg.autoLookupEnabled !== false) {
-        try {
-          await processSongLookup(songId);
-        } catch (e) {
-          console.error(`[cumu] Direct upload lookup error for ${songId}:`, e.message);
-        }
-      } else {
-        queueSongForLookup(songId);
+      results.push({ id: songId, title: songTitle, artist: artistName, album: albumTitle, genre: genreName, year: meta.year, codec: meta.codec });
+    }
+
+    // Recognize the new songs, then put them on albums together. What fails
+    // (MusicBrainz down) becomes 'pending' and is retried by the next scan.
+    const recognized = [];
+    const failed = [];
+    for (const id of toRecognize) {
+      if (failed.length >= 2) { failed.push(id); continue; }
+      try {
+        if (await recognizeSong(id)) recognized.push(id);
+      } catch (e) {
+        failed.push(id);
+        console.error(`[cumu] Direct upload lookup error for ${id}:`, e.message);
       }
-
-      const updatedSong = db.prepare('SELECT s.*, ar.name as artist_name, al.title as album_title FROM songs s LEFT JOIN artists ar ON ar.id=s.artist_id LEFT JOIN albums al ON al.id=s.album_id WHERE s.id=?').get(songId);
-
-      results.push({
-        id: songId,
-        title: updatedSong?.title || songTitle,
-        artist: updatedSong?.artist_name || artistName,
-        album: updatedSong?.album_title || albumTitle,
-        genre: updatedSong?.genre || genreName,
-        year: updatedSong?.year || meta.year,
-        codec: meta.codec
-      });
+    }
+    if (recognized.length) applyMatches(recognized);
+    for (const id of failed) db.prepare("UPDATE songs SET lookup_status = 'pending' WHERE id = ?").run(id);
+    if (failed.length) scheduleLookupRetry(recognized.length > 0);
+    for (const r of results.filter(x => !x.skipped)) {
+      const now = db.prepare('SELECT s.title, s.genre, s.year, s.lookup_status, COALESCE(s.artist_credit, ar.name) AS artist, al.title AS album FROM songs s LEFT JOIN artists ar ON ar.id=s.artist_id LEFT JOIN albums al ON al.id=s.album_id WHERE s.id=?').get(r.id);
+      if (now) Object.assign(r, now);
     }
 
     const uploaded = results.length - skipped;
@@ -360,8 +372,8 @@ function findAlbumInFolder(db, relativePath, albumTitle) {
 // ── Scan job ──────────────────────────────────────────────────────────────────
 // A scan runs entirely on the server, so closing the browser does not stop it:
 //   1. new files in the music folder are indexed (tags read, song inserted),
-//   2. every indexed song goes through the metadata lookup (MusicBrainz ->
-//      Mistral). Songs waiting for it carry lookup_status = 'pending', so an
+//   2. every indexed song is recognized (services/matching.js) and put on its
+//      album together with the rest of its folder. Songs waiting for it carry lookup_status = 'pending', so an
 //      interrupted scan continues after a restart.
 //   3. albums without cover get one (embedded artwork, then Cover Art
 //      Archive), when covers are switched on. Albums not searched yet have
@@ -486,9 +498,9 @@ async function indexFile(db, item) {
   if (pendingUploads.has(item.relativePath) || db.prepare('SELECT 1 FROM songs WHERE filename = ?').get(item.relativePath)) return false;
 
   const ext      = path.extname(item.relativePath).toLowerCase();
-  const artistId = getOrCreateArtist(db, meta.artist);
+  const artistId = artistIdForCredit(db, meta.credits[0]);
   const albumId  = (!meta.albumArtistTag && findAlbumInFolder(db, item.relativePath, meta.album))
-    || getOrCreateAlbum(db, meta.album, getOrCreateArtist(db, meta.albumArtist), meta);
+    || getOrCreateAlbum(db, meta.album, albumArtistIdFor(db, meta, artistId), meta);
   const fileSize = fs.statSync(item.fullPath).size;
 
   // Another file with the same song is already indexed: don't add it twice
@@ -499,32 +511,63 @@ async function indexFile(db, item) {
     return false;
   }
 
+  const songId = uuidv4();
   insertSong(db, {
-    id: uuidv4(), title: meta.title, artist_id: artistId, album_id: albumId,
+    id: songId, title: meta.title, artist_id: artistId, album_id: albumId,
     filename: item.relativePath, duration: meta.duration, track_number: meta.track,
     genre: meta.genre, year: meta.year, is_audiobook: 0,
     file_size: fileSize, cover: null, mime_type: mimeForExt(ext),
-    is_user_edited: 0, lookup_status: 'pending',
+    is_user_edited: 0, lookup_status: 'pending', disc_number: meta.disc,
   });
+  setSongArtists(db, songId, meta.credits);
   return true;
 }
 
+// Only recognizes the song; the scan applies whole folders afterwards
 async function lookupScannedSong(db, song) {
   let status = 'error';
+  let outcome = null;
   try {
-    if (song.is_user_edited) {
+    if (song.is_user_edited || song.is_audiobook) {
       status = 'skipped';
     } else {
-      const result = await processSongLookup(song.id);
-      status = result.ok ? 'matched' : 'unmatched';
+      const result = await recognizeSong(song.id);
+      // applyMatches replaces 'recognized' with the outcome
+      status = result ? 'recognized' : 'skipped';
+      outcome = result?.status || 'skipped';
     }
   } catch (err) {
     console.error(`[cumu] Scan lookup error for ${song.id}:`, err.message);
+    if (/nicht erreichbar|not reachable/.test(err.message)) outcome = 'offline';
   } finally {
     // Always leave 'pending', or the lookup loop would pick the song again
     db.prepare('UPDATE songs SET lookup_status = ? WHERE id = ?').run(status, song.id);
   }
-  return status;
+  return outcome || status;
+}
+
+// Albums are decided for a folder at a time. When a folder is cut by one of
+// these steps, the songs already applied are taken into account again.
+const APPLY_EVERY = 25;
+
+// MusicBrainz or AcoustID down or overloaded: the scan stops asking after some
+// failures in a row, and the songs left are tried again later by themselves.
+const OFFLINE_LIMIT = 3;
+const RETRY_MIN_MS = 10 * 60 * 1000;
+const RETRY_MAX_MS = 6 * 60 * 60 * 1000;
+let retryDelay = RETRY_MIN_MS;
+let retryTimer = null;
+function scheduleLookupRetry(progress = false) {
+  if (progress) retryDelay = RETRY_MIN_MS;
+  clearTimeout(retryTimer);
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    if (!isLookupEnabled()) return;
+    if (router.isBusy()) return scheduleLookupRetry();
+    runLibraryScan().catch(err => console.error('[cumu] Lookup retry error:', err.message));
+  }, retryDelay);
+  retryTimer.unref();
+  retryDelay = Math.min(retryDelay * 2, RETRY_MAX_MS);
 }
 
 // Only one scan runs at a time; overlapping calls share the running scan.
@@ -593,25 +636,35 @@ async function scanLibrary() {
 
     // 2. Look up every song the scan indexed (including leftovers of an
     //    interrupted scan). Stops early if the lookup is switched off meanwhile.
-    const counts = { matched: 0, unmatched: 0, skipped: 0, error: 0 };
+    const counts = { matched: 0, review: 0, unmatched: 0, skipped: 0, error: 0 };
     scan.phase = 'lookup';
     const nextPending = db.prepare(`
-      SELECT s.id, s.title, s.is_user_edited, ar.name AS artist_name
+      SELECT s.id, s.title, s.is_user_edited, s.is_audiobook, ar.name AS artist_name
       FROM songs s LEFT JOIN artists ar ON ar.id = s.artist_id
-      WHERE s.lookup_status = 'pending' ORDER BY s.created_at LIMIT 1
+      WHERE s.lookup_status = 'pending' ORDER BY s.created_at, s.filename LIMIT 1
     `);
-    while (isLookupEnabled()) {
+    let batch = [];
+    let offlineInRow = 0;
+    let offline = 0;
+    while (isLookupEnabled() && offlineInRow < OFFLINE_LIMIT) {
       const song = nextPending.get();
       if (!song) break;
       scan.lookupTotal = scan.lookupDone + countPendingLookups(db);
       scan.current = song.artist_name ? `${song.artist_name} – ${song.title}` : song.title;
       const started = Date.now();
-      counts[await lookupScannedSong(db, song)]++;
+      const status = await lookupScannedSong(db, song);
+      counts[status === 'offline' ? 'error' : status]++;
+      if (status === 'offline') { offline++; offlineInRow++; }
+      if (['matched', 'review', 'unmatched'].includes(status)) { batch.push(song.id); offlineInRow = 0; }
+      // Titles and artists show up along the way, not only at the end
+      if (batch.length >= APPLY_EVERY) { applyMatches(batch); batch = []; }
       if (!song.is_user_edited) recordTime(scan.lookupTimes, Date.now() - started);
       scan.lookupDone++;
     }
+    if (batch.length) applyMatches(batch);
+    if (offline) scheduleLookupRetry(counts.matched + counts.review + counts.unmatched > 0);
     if (scan.lookupDone > 0) {
-      log('info', 'metadata', `Library scan lookup: ${counts.matched} matched, ${counts.unmatched} without match, ${counts.error} failed`);
+      log('info', 'metadata', `Library scan lookup: ${counts.matched} matched, ${counts.review} to check, ${counts.unmatched} without match, ${counts.error} failed`);
     }
 
     // The library is usable now: the first scan no longer locks the client
@@ -676,7 +729,8 @@ async function checkLibrary() {
   const musicPath = getExistingScanPath();
   scan.newFiles = musicPath ? (await findNewFiles(db, musicPath)).length : 0;
   if (runningScan) return runningScan; // a scan started while we were looking
-  const pending = isLookupEnabled() ? countPendingLookups(db) : 0;
+  // While a retry is planned (MusicBrainz down), waiting songs are no reason to scan
+  const pending = isLookupEnabled() && !retryTimer ? countPendingLookups(db) : 0;
   const pendingCovers = coversWanted() ? countPendingCovers(db) : 0;
   if (!scan.newFiles && !pending && !pendingCovers) return Promise.resolve(null);
   if (isInitialMode(db) && getConfig().initialScanStarted !== true) return Promise.resolve(null);
@@ -754,13 +808,14 @@ router.put('/songs/:id', requireAdmin, (req, res) => {
     if (!song) return res.status(404).json({ error: 'Song not found' });
 
     let artistId = song.artist_id;
-    if (artist !== undefined) artistId = artist ? getOrCreateArtist(db, artist) : null;
+    if (artist !== undefined) artistId = applyArtistInput(db, song, artist);
     let albumId = song.album_id;
     if (album !== undefined) albumId = album ? resolveEditedSongAlbum(db, song, album, artistId, { year, genre }) : null;
 
     db.prepare('UPDATE songs SET title=COALESCE(?,title), artist_id=?, album_id=?, genre=COALESCE(?,genre), year=COALESCE(?,year), track_number=COALESCE(?,track_number), is_audiobook=COALESCE(?,is_audiobook), is_user_edited=1 WHERE id=?')
       .run(title || null, artistId, albumId, genre || null, year || null, track_number || null, is_audiobook != null ? (is_audiobook ? 1 : 0) : null, req.params.id);
     cleanupOrphanedAlbums(db);
+    cleanupOrphanedArtists(db);
 
     res.json(db.prepare('SELECT * FROM songs WHERE id=?').get(req.params.id));
   } catch (err) {
@@ -778,7 +833,7 @@ router.put('/albums/:id', requireAdmin, (req, res) => {
 
     let artistId = album.artist_id;
     if (artist !== undefined) artistId = artist ? getOrCreateArtist(db, artist) : null;
-    db.prepare('UPDATE albums SET title=COALESCE(?,title), artist_id=?, year=COALESCE(?,year), genre=COALESCE(?,genre) WHERE id=?')
+    db.prepare('UPDATE albums SET title=COALESCE(?,title), artist_id=?, year=COALESCE(?,year), genre=COALESCE(?,genre), is_user_edited=1 WHERE id=?')
       .run(title || null, artistId, year || null, genre || null, req.params.id);
     // Renamed: the old MusicBrainz match no longer applies, and an album that
     // had no cover is searched again under its new name
@@ -847,6 +902,7 @@ router.get('/config', requireAdmin, (req, res) => {
     enableAiCorrection:     cfg.enableAiCorrection === true,
     aiModel:                cfg.aiModel || 'mistral-small-latest',
     fanartApiKey:           cfg.fanartApiKey || '',
+    acoustidApiKey:         cfg.acoustidApiKey || '',
     coverPath:              covers.getCoverPath(),
     coverPathDefault:       covers.getDefaultCoverPath(),
     coverAutoEnabled:       covers.isCoverAutoEnabled(),
@@ -897,7 +953,7 @@ router.put('/config', requireAdmin, async (req, res) => {
     enablePublicPodcasts, podcastApiSource, podcastIndexKey,
     podcastIndexSecret, customPodcastFeeds,
     autoLookupEnabled, mistralApiKey, enableAiCorrection, aiModel,
-    coverPath, coverAutoEnabled, coverOnlineEnabled, fanartApiKey
+    coverPath, coverAutoEnabled, coverOnlineEnabled, fanartApiKey, acoustidApiKey
   } = req.body;
 
   if (coverPath !== undefined) {
@@ -934,6 +990,10 @@ router.put('/config', requireAdmin, async (req, res) => {
   if (mistralApiKey !== undefined) setConfig('mistralApiKey', mistralApiKey);
   if (enableAiCorrection !== undefined) setConfig('enableAiCorrection', !!enableAiCorrection);
   if (aiModel !== undefined) setConfig('aiModel', aiModel);
+  if (acoustidApiKey !== undefined) {
+    setConfig('acoustidApiKey', String(acoustidApiKey || '').trim());
+    matching.resetKeyState();
+  }
   if (fanartApiKey !== undefined) {
     const changed = String(fanartApiKey || '').trim() !== String(getConfig().fanartApiKey || '').trim();
     setConfig('fanartApiKey', String(fanartApiKey || '').trim());
@@ -1057,7 +1117,7 @@ let correctionTimer = null;
 let nextCorrectionAt = null;
 
 function runLibraryCorrection(trigger = 'daily') {
-  if (runningScan || activeUploads > 0) return { postponed: true };
+  if (runningScan || activeUploads > 0 || rematch.isApplying()) return { postponed: true };
   // Albums split by collaborations are only merged once the database was
   // backed up before the first run of these rules (see server.js)
   const result = dedupeLibrary(getDB(), findSongFile, { splitAlbums: getConfig().albumMergeBackup === 2 });
@@ -1111,9 +1171,67 @@ router.post('/agents/test', requireAdmin, async (req, res) => {
   res.json(result);
 });
 
-router.post('/lookup/trigger', requireAdmin, async (req, res) => {
-  const result = await triggerLibraryAutoLookup();
-  res.json(result);
+// ── SONG RECOGNITION ──────────────────────────────────────────────────────────
+
+const REVIEW_SQL = `
+  FROM songs s JOIN song_matches m ON m.song_id = s.id AND m.applied = 1
+  WHERE s.lookup_status IN ('review', 'unmatched') AND COALESCE(s.is_user_edited, 0) = 0 AND COALESCE(s.is_audiobook, 0) = 0`;
+
+router.get('/matching/status', requireAdmin, (req, res) => {
+  res.json({
+    keySet: !!acoustid.getKey(), tool: acoustid.fingerprintTool(), soundEnabled: acoustid.isEnabled(),
+    review: getDB().prepare(`SELECT COUNT(*) AS c ${REVIEW_SQL}`).get().c,
+    rematch: rematch.status(),
+  });
+});
+
+router.post('/acoustid/test', requireAdmin, async (req, res) => {
+  res.json(await acoustid.testKey(req.body?.apiKey !== undefined ? req.body.apiKey : acoustid.getKey()));
+});
+
+// Songs cumu is not sure about, with suggestions
+router.get('/matching/review', requireAdmin, (req, res) => {
+  const db = getDB();
+  const rows = db.prepare(`
+    SELECT s.id, s.title, s.album_id, s.artist_id, s.artist_credit, s.duration, s.original_name, s.filename, m.reason, m.suggestions,
+      (SELECT name FROM artists WHERE id = s.artist_id) AS artist_name, (SELECT title FROM albums WHERE id = s.album_id) AS album_title
+    ${REVIEW_SQL} ORDER BY (m.suggestions = '[]'), s.created_at DESC LIMIT 200
+  `).all();
+  res.json({
+    total: db.prepare(`SELECT COUNT(*) AS c ${REVIEW_SQL}`).get().c,
+    songs: rows.map(r => ({ ...r, suggestions: JSON.parse(r.suggestions || '[]') })),
+  });
+});
+
+// Body: { recordingId } takes that recording, { keep: true } leaves the song as it is
+router.post('/matching/review/:id', requireAdmin, async (req, res) => {
+  try {
+    if (req.body?.keep) {
+      getDB().prepare("UPDATE songs SET is_user_edited = 1, lookup_status = 'skipped' WHERE id = ?").run(req.params.id);
+      return res.json({ ok: true });
+    }
+    const result = await chooseRecording(req.params.id, req.body?.recordingId);
+    res.status(result.ok ? 200 : 400).json(result);
+  } catch (err) {
+    res.status(502).json({ ok: false, error: err.message });
+  }
+});
+
+// The whole library again: look (preview) -> apply or discard
+router.post('/rematch/start', requireAdmin, async (req, res) => res.json(await rematch.start(router.isBusy)));
+router.get('/rematch/preview', requireAdmin, (req, res) => res.json(rematch.preview()));
+router.post('/rematch/discard', requireAdmin, (req, res) => res.json(rematch.discard()));
+router.post('/rematch/apply', requireAdmin, async (req, res) => {
+  if (runningScan || activeUploads > 0) return res.status(409).json({ error: 'Gerade läuft ein Scan oder Upload. Bitte danach noch einmal versuchen.' });
+  try {
+    const result = await rematch.apply(Array.isArray(req.body?.exclude) ? req.body.exclude : []);
+    if (!result.ok) return res.status(409).json(result);
+    try { runLibraryCorrection('rematch'); } catch (err) { console.error('[cumu] Automatic correction error:', err.message); }
+    try { artistArt.start(getDB()); } catch (err) { console.error('[cumu] Artist pictures error:', err.message); }
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: 'Übernehmen fehlgeschlagen, es wurde nichts geändert: ' + err.message });
+  }
 });
 
 router.post('/songs/:id/lookup', requireAdmin, async (req, res) => {
@@ -1423,7 +1541,7 @@ router.repairMergedAlbums = repairMergedAlbums;
 router.runLibraryCorrection = runLibraryCorrection;
 router.scheduleLibraryCorrection = scheduleLibraryCorrection;
 router.findSongFile  = findSongFile;
-router.isBusy        = () => !!runningScan || activeUploads > 0;
+router.isBusy        = () => !!runningScan || activeUploads > 0 || rematch.isApplying();
 router.handleUpload   = handleUpload;
 router.processUpload   = processUpload;
 

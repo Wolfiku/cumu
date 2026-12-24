@@ -135,6 +135,9 @@ app.use(express.static(path.join(__dirname, '../public')));
 
 // ── API Routes ────────────────────────────────────────────────────────────────
 
+// Songs in every answer carry the list of their artists
+app.use(['/api', '/admin', '/user'], require('./services/songArtists').withArtists(getDB));
+
 app.use('/auth',   authRoutes);
 app.use('/oauth',  oauthRoutes);
 app.use('/api',    socialRoutes);
@@ -188,6 +191,8 @@ function startBackgroundScanner() {
         isBusy: adminRoutes.isBusy,
         findFile: adminRoutes.findSongFile,
       });
+      // A new recognition of the whole library that a restart interrupted
+      require('./services/rematch').resume(adminRoutes.isBusy);
       setInterval(() => {
         try {
           adminRoutes.checkLibrary().catch(err => console.error('[cumu] Library scan error:', err.message));

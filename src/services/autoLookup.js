@@ -1,245 +1,223 @@
 /**
  * src/services/autoLookup.js
- * Automatic Metadata Lookup Service.
- * Implements: MusicBrainz -> Mistral AI Correction -> MusicBrainz retry -> AI Fallback chain.
- * Enforces strict user precedence (user-edited data is never overwritten).
+ * Recognizes songs and writes the result into the library.
+ *
+ *   recognizeSong()  asks services/matching.js and stores the answer in
+ *                    song_matches (the library stays as it is)
+ *   applyMatches()   writes title, artists, genre and albums of recognized
+ *                    songs. Albums are decided for whole groups at a time
+ *                    (services/albumMatch.js).
+ *
+ * New songs go through both at once. For the songs that are already in the
+ * library, services/rematch.js shows a preview in between.
+ * Songs edited by a person are never changed.
  */
 
 'use strict';
 
-const { getDB, getConfig, log, getOrCreateArtist } = require('../db');
-const { searchMusicBrainz, sameName } = require('./musicbrainz');
-const { correctTrackInfo, fetchSpecificGenre } = require('./mistral');
+const { getDB, getConfig, log } = require('../db');
+const { identify } = require('./matching');
+const { getRecording, versionMarkers, creditText } = require('./musicbrainz');
+const { fetchSpecificGenre } = require('./mistral');
 const { isGenreValid, normalizeGenre } = require('../utils/genresList');
-const { getOrCreateAlbum, cleanupOrphanedAlbums } = require('./albums');
+const { cleanupOrphanedAlbums } = require('./albums');
+const { groupKey, planAlbums, applyAlbumPlan } = require('./albumMatch');
+const { setSongArtists, creditsFromTags, cleanupOrphanedArtists } = require('./songArtists');
 
-let isLookupRunning = false;
-let lookupQueue = [];
-
-
-/**
- * Updates a single song's metadata when a lookup is successful.
- */
-function applyMetadataToSong(songId, meta, sourceName) {
-  const db = getDB();
-  const song = db.prepare(`
-    SELECT s.*, ar.name as artist_name, al.title as album_title 
-    FROM songs s 
-    LEFT JOIN artists ar ON ar.id = s.artist_id 
-    LEFT JOIN albums al ON al.id = s.album_id 
-    WHERE s.id = ?
-  `).get(songId);
-
-  if (!song) return false;
-
-  // When lookup succeeds, update metadata fields with official fetched values
-  const finalTitle = meta.title || song.title;
-  const finalArtistName = meta.artist || song.artist_name;
-  const finalAlbumTitle = meta.album || song.album_title;
-  const finalYear = meta.year || song.year;
-  const finalGenre = meta.genre || song.genre;
-  const finalTrackNumber = meta.track_number || song.track_number;
-
-  const artistId = getOrCreateArtist(db, finalArtistName);
-
-  // Preserve cover from existing album if available
-  const existingAlbum = song.album_id ? db.prepare('SELECT * FROM albums WHERE id = ?').get(song.album_id) : null;
-  const albumMeta = {
-    year: finalYear,
-    genre: finalGenre,
-    cover: existingAlbum?.cover || null
-  };
-
-  const albumId = getOrCreateAlbum(db, finalAlbumTitle, artistId, albumMeta, song.album_id);
-
-  // Remember which MusicBrainz release the album is, so its cover can be
-  // fetched later. Only when the album really is that release (the file's own
-  // album tag wins over the lookup and may name a different album).
-  const release = meta.release;
-  if (albumId && release?.id && sameName(release.title, finalAlbumTitle)) {
-    db.prepare('UPDATE albums SET mb_release_id = ?, mb_release_group_id = COALESCE(?, mb_release_group_id) WHERE id = ? AND mb_release_id IS NULL')
-      .run(release.id, release.groupId || null, albumId);
+function initMatches(db) {
+  const songCols = db.prepare('PRAGMA table_info(songs)').all().map(c => c.name);
+  // original_name: name of the uploaded file (it is stored under a random one).
+  // import_group: songs of one upload
+  for (const [col, type] of [['original_name', 'TEXT'], ['import_group', 'TEXT'], ['disc_number', 'INTEGER'], ['mb_recording_id', 'TEXT']]) {
+    if (!songCols.includes(col)) db.exec(`ALTER TABLE songs ADD COLUMN ${col} ${type}`);
   }
-
-  db.prepare(`
-    UPDATE songs 
-    SET title = ?, artist_id = ?, album_id = ?, genre = ?, year = ?, track_number = ?
-    WHERE id = ?
-  `).run(finalTitle, artistId, albumId, finalGenre, finalYear, finalTrackNumber, songId);
-
-  cleanupOrphanedAlbums(db);
-
-  log('info', 'metadata', `Auto-Lookup applied (${sourceName}) for "${finalTitle}" (${finalArtistName || 'Unbekannt'})`);
-  return true;
-}
-
-/**
- * Helper to refine non-standard or generic genres via Mistral AI.
- * Forces AI to research actual song style and pick strictly from ALLOWED_GENRES.
- */
-async function refineGenericGenre(meta, song, cfg) {
-  const isValid = isGenreValid(meta.genre);
-  if (!isValid && cfg.mistralApiKey) {
-    const specificGenre = await fetchSpecificGenre({
-      title: meta.title || song.title,
-      artist: meta.artist || song.artist_name,
-      album: meta.album || song.album_title
-    }, cfg.mistralApiKey, cfg.aiModel);
-
-    if (specificGenre && isGenreValid(specificGenre)) {
-      meta.genre = specificGenre;
-    }
-  } else if (meta.genre) {
-    const normalized = normalizeGenre(meta.genre);
-    if (normalized) meta.genre = normalized;
-  }
-  return meta;
-}
-
-/**
- * A text search can't tell which release of a song the file comes from, so
- * album, year and track number from MusicBrainz only fill in missing values
- * and never replace what the file's tags say.
- */
-function keepTaggedRelease(meta, song) {
-  if (song.album_title) meta.album = null;
-  if (song.year) meta.year = null;
-  if (song.track_number) meta.track_number = null;
-  return meta;
-}
-
-/**
- * Executes lookup logic for a specific song ID.
- */
-async function processSongLookup(songId) {
-  const db = getDB();
-  const cfg = getConfig();
-  const song = db.prepare(`
-    SELECT s.*, ar.name as artist_name, al.title as album_title 
-    FROM songs s 
-    LEFT JOIN artists ar ON ar.id = s.artist_id 
-    LEFT JOIN albums al ON al.id = s.album_id 
-    WHERE s.id = ?
-  `).get(songId);
-
-  if (!song) return { ok: false, error: 'Song not found' };
-
-  // 1. Initial MusicBrainz Lookup
-  let mbResult = await searchMusicBrainz(song.title, song.artist_name || '', song.album_title || '', song.duration || 0);
-
-  if (mbResult) {
-    mbResult = await refineGenericGenre(keepTaggedRelease(mbResult, song), song, cfg);
-    applyMetadataToSong(songId, mbResult, 'MusicBrainz');
-    return { ok: true, source: 'MusicBrainz', metadata: mbResult };
-  }
-
-  // 2. MusicBrainz failed -> Check AI lookup configuration
-  const enableAi = cfg.enableAiCorrection === true;
-  const apiKey = cfg.mistralApiKey;
-
-  if (!enableAi || !apiKey) {
-    log('info', 'metadata', `Auto-Lookup: MusicBrainz match not found for "${song.title}". AI correction disabled/unconfigured.`);
-    return { ok: false, error: 'MusicBrainz match not found, AI lookup disabled' };
-  }
-
-  // 3. Mistral AI Inspection & Correction
-  const aiResult = await correctTrackInfo({
-    title: song.title,
-    artist: song.artist_name,
-    album: song.album_title,
-    filename: song.filename
-  }, apiKey, cfg.aiModel);
-
-  if (aiResult.status === 'match_found' && aiResult.confidence >= 0.7) {
-    // 3a. Retry MusicBrainz with AI-corrected tags
-    let mbResult2 = await searchMusicBrainz(
-      aiResult.title || song.title,
-      aiResult.artist || song.artist_name || '',
-      aiResult.album || song.album_title || '',
-      song.duration || 0
+  // Recognized right before a restart but not written yet, or failed: once more
+  db.prepare("UPDATE songs SET lookup_status = 'pending' WHERE lookup_status IN ('recognized', 'error')").run();
+  const albumCols = db.prepare('PRAGMA table_info(albums)').all().map(c => c.name);
+  if (!albumCols.includes('is_user_edited')) db.exec('ALTER TABLE albums ADD COLUMN is_user_edited INTEGER DEFAULT 0');
+  // What a song was recognized as. applied = 0: only found so far (preview)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS song_matches (
+      song_id     TEXT NOT NULL REFERENCES songs(id) ON DELETE CASCADE,
+      status      TEXT NOT NULL,            -- 'matched' | 'review' | 'unmatched'
+      source      TEXT,
+      reason      TEXT,
+      recording   TEXT,
+      suggestions TEXT,
+      tags        TEXT,
+      group_key   TEXT,
+      applied     INTEGER NOT NULL DEFAULT 0,
+      updated_at  INTEGER DEFAULT (unixepoch()),
+      PRIMARY KEY (song_id, applied)
     );
-
-    if (mbResult2) {
-      mbResult2 = await refineGenericGenre(keepTaggedRelease(mbResult2, song), song, cfg);
-      applyMetadataToSong(songId, mbResult2, 'MusicBrainz (via Mistral AI)');
-      return { ok: true, source: 'MusicBrainz (AI-assisted)', metadata: mbResult2 };
-    }
-
-    // 3b. MusicBrainz STILL does not list the song -> Fallback to AI metadata directly
-    const refinedAi = await refineGenericGenre(aiResult, song, cfg);
-    applyMetadataToSong(songId, refinedAi, 'Mistral AI (Direct Fallback)');
-    return { ok: true, source: 'Mistral AI', metadata: refinedAi };
-  }
-
-  // 4. AI indicates human review is required or not found
-  log('info', 'metadata', `[AI Lookup] Lied benötigt menschliche Überprüfung: "${song.title}" (${song.filename}) - ${aiResult.reasoning || 'Unklar'}`);
-  return { ok: false, source: 'Needs Human Review', reasoning: aiResult.reasoning };
+    CREATE INDEX IF NOT EXISTS idx_song_matches_group ON song_matches(group_key);
+  `);
 }
 
-/**
- * Triggers background auto-lookup for all songs missing metadata or having generic/non-standard genre.
- */
-async function triggerLibraryAutoLookup() {
+const parse = text => { try { return JSON.parse(text); } catch { return null; } };
+
+function getSong(db, id) {
+  return db.prepare(`
+    SELECT s.*, ar.name AS artist_name, al.title AS album_title
+    FROM songs s LEFT JOIN artists ar ON ar.id = s.artist_id LEFT JOIN albums al ON al.id = s.album_id
+    WHERE s.id = ?
+  `).get(id);
+}
+
+function storeMatch(db, song, match) {
+  const recording = match.recording || null;
+  db.prepare(`
+    INSERT OR REPLACE INTO song_matches (song_id, status, source, reason, recording, suggestions, tags, group_key, applied, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, unixepoch())
+  `).run(song.id, match.status, match.source || null, match.reason || null, recording && JSON.stringify(recording),
+    JSON.stringify(match.suggestions || []), JSON.stringify(match.tags || {}), groupKey(song, match.tags));
+}
+
+/** Finds out what a song is and remembers it. Throws when a service is down. */
+async function recognizeSong(songId) {
   const db = getDB();
+  const song = getSong(db, songId);
+  if (!song) return null;
+  const file = require('../routes/admin').findSongFile(song.filename);
+  const match = await identify(song, file);
+  if (match.status === 'matched') match.recording.genre = await genreFor(song, match);
+  if (!db.prepare('SELECT 1 FROM songs WHERE id = ?').get(songId)) return null; // deleted meanwhile
+  storeMatch(db, song, match);
+  return match;
+}
+
+/** A genre of cumu's list; only when the song has none. */
+async function genreFor(song, { recording }) {
+  if (isGenreValid(song.genre)) return null;
+  const known = recording.genres.map(normalizeGenre).find(Boolean);
+  if (known) return known;
   const cfg = getConfig();
+  if (!cfg.mistralApiKey) return null;
+  return fetchSpecificGenre({ title: recording.title, artist: creditText(recording.credits), album: song.album_title }, cfg.mistralApiKey, cfg.aiModel);
+}
 
-  if (cfg.autoLookupEnabled === false) {
-    return { queued: 0, message: 'Auto-Lookup ist in den Einstellungen deaktiviert.' };
-  }
+/** MusicBrainz' title, or the song's own when only that says "(Live)" etc. */
+function finalTitle(recording, tags, song) {
+  const own = tags.title || song.title;
+  const more = versionMarkers(own).some(m => !versionMarkers(recording.title).includes(m));
+  return more && tags.title ? own : recording.title;
+}
 
-  const allSongs = db.prepare(`
-    SELECT id, genre, year, artist_id, album_id FROM songs
-  `).all();
+function loadItems(db, songIds, applied = 0) {
+  const row = db.prepare('SELECT m.*, s.filename FROM song_matches m JOIN songs s ON s.id = m.song_id WHERE m.song_id = ? AND m.applied = ?');
+  return songIds.map(id => row.get(id, applied)).filter(Boolean).map(m => ({
+    id: m.song_id, key: m.group_key, status: m.status, source: m.source, tags: parse(m.tags) || {}, recording: parse(m.recording),
+  }));
+}
 
-  const candidateSongs = allSongs.filter(s => {
-    return !s.year || !s.artist_id || !s.album_id || !s.genre || !isGenreValid(s.genre);
+/** Songs of the same groups that were recognized before (their album may win). */
+function loadCompanions(db, items) {
+  const have = new Set(items.map(i => i.id));
+  const ids = new Set();
+  const inGroup = db.prepare(`
+    SELECT m.song_id FROM song_matches m JOIN songs s ON s.id = m.song_id
+    WHERE m.group_key = ? AND m.applied = 1 AND COALESCE(s.is_user_edited, 0) = 0
+  `);
+  for (const key of new Set(items.map(i => i.key))) for (const r of inGroup.all(key)) if (!have.has(r.song_id)) ids.add(r.song_id);
+  return loadItems(db, [...ids], 1);
+}
+
+/** The artists a song gets, or null to leave them as they are. */
+function creditsFor(item, song) {
+  if (item.recording) return item.recording.credits;
+  // Not recognized: the file's own artists, unless the library already says
+  // something else
+  const credits = creditsFromTags(item.tags);
+  const untouched = !song.artist_name || song.artist_name === item.tags.artist || song.artist_name === credits[0]?.name;
+  return credits.length && untouched ? credits : null;
+}
+
+/** Writes stored matches into the library. force: also songs edited by hand */
+function applyMatches(songIds, { force = false } = {}) {
+  const db = getDB();
+  db.transaction(() => {
+    const items = loadItems(db, songIds).filter(i => {
+      const song = db.prepare('SELECT is_user_edited, is_audiobook FROM songs WHERE id = ?').get(i.id);
+      return !song.is_audiobook && (force || !song.is_user_edited);
+    });
+    const replacedArtists = new Map();
+    for (const item of items) {
+      const song = getSong(db, item.id);
+      const credits = creditsFor(item, song);
+      if (credits) {
+        const mainId = setSongArtists(db, song.id, credits);
+        if (song.artist_id && mainId && song.artist_id !== mainId) replacedArtists.set(song.artist_id, mainId);
+      }
+      if (item.recording) {
+        db.prepare('UPDATE songs SET title = ?, genre = COALESCE(?, genre), mb_recording_id = ? WHERE id = ?')
+          .run(finalTitle(item.recording, item.tags, song), item.recording.genre || null, item.recording.id, song.id);
+      }
+      db.prepare('UPDATE songs SET lookup_status = ? WHERE id = ?').run(item.status, song.id);
+      db.prepare('DELETE FROM song_matches WHERE song_id = ? AND applied = 1').run(song.id);
+      db.prepare('UPDATE song_matches SET applied = 1 WHERE song_id = ?').run(song.id);
+    }
+    for (const plan of planAlbums([...items, ...loadCompanions(db, items)])) applyAlbumPlan(db, plan);
+    cleanupOrphanedAlbums(db);
+    cleanupOrphanedArtists(db, replacedArtists);
+  })();
+}
+
+/**
+ * What applyMatches would change, without changing anything:
+ * [{ id, status, source, before, after }] with title, artists and album
+ */
+function previewMatches(songIds) {
+  const db = getDB();
+  const items = loadItems(db, songIds);
+  const albums = new Map();
+  for (const plan of planAlbums(items)) for (const id of plan.songIds) albums.set(id, plan);
+  const albumOf = db.prepare('SELECT al.title, al.is_user_edited, ar.name AS artist FROM albums al LEFT JOIN artists ar ON ar.id = al.artist_id WHERE al.id = ?');
+  return items.map(item => {
+    const song = getSong(db, item.id);
+    const album = (song.album_id && albumOf.get(song.album_id)) || {};
+    const plan = album.is_user_edited ? null : albums.get(item.id);
+    const credits = creditsFor(item, song);
+    const before = { title: song.title, artist: song.artist_credit || song.artist_name, album: album.title || null, albumArtist: album.artist || null };
+    const after = {
+      title: item.recording ? finalTitle(item.recording, item.tags, song) : song.title,
+      artist: credits ? creditText(credits) : before.artist,
+      album: plan ? plan.title : before.album,
+      albumArtist: plan?.artist ? plan.artist.name : before.albumArtist,
+    };
+    // Also a change: one artist "A & B" becomes the two artists A and B
+    const mainChanges = !!credits && credits[0].name !== song.artist_name;
+    return { id: song.id, status: item.status, source: item.source, before, after, changed: mainChanges || Object.keys(after).some(k => (after[k] || null) !== (before[k] || null)) };
   });
-
-  for (const s of candidateSongs) {
-    if (!lookupQueue.includes(s.id)) {
-      lookupQueue.push(s.id);
-    }
-  }
-
-  processQueue();
-
-  return { queued: candidateSongs.length, message: `${candidateSongs.length} Lieder zur automatischen Hintergrund-Suche hinzugefügt.` };
 }
 
-
-/**
- * Processes queued song lookups sequentially.
- */
-async function processQueue() {
-  if (isLookupRunning || lookupQueue.length === 0) return;
-  isLookupRunning = true;
-
-  while (lookupQueue.length > 0) {
-    const songId = lookupQueue.shift();
-    try {
-      await processSongLookup(songId);
-    } catch (err) {
-      console.error(`[cumu] AutoLookup error for ${songId}:`, err.message);
-    }
+/** Recognizes one song right away and applies it (lookup button). */
+async function processSongLookup(songId) {
+  const match = await recognizeSong(songId);
+  if (!match) return { ok: false, error: 'Song not found' };
+  applyMatches([songId], { force: true });
+  if (match.status === 'matched') {
+    const { recording } = match;
+    log('info', 'metadata', `Erkannt (${match.source}): ${creditText(recording.credits)} – ${recording.title}`);
+    return { ok: true, source: match.source, metadata: { title: recording.title, artist: creditText(recording.credits), artists: recording.credits.map(c => c.name) } };
   }
-
-  isLookupRunning = false;
+  return { ok: false, status: match.status, reasoning: match.reason };
 }
 
-/**
- * Queues a single song for background lookup.
- */
-function queueSongForLookup(songId) {
-  const cfg = getConfig();
-  if (cfg.autoLookupEnabled === false) return;
-  if (!lookupQueue.includes(songId)) {
-    lookupQueue.push(songId);
-    processQueue();
-  }
+/** The admin picked one of the suggestions (or any MusicBrainz recording). */
+async function chooseRecording(songId, recordingId) {
+  const db = getDB();
+  const song = getSong(db, songId);
+  if (!song) return { ok: false, error: 'Lied nicht gefunden' };
+  const recording = await getRecording(recordingId);
+  if (!recording) return { ok: false, error: 'MusicBrainz kennt diese Aufnahme nicht' };
+  const stored = db.prepare('SELECT tags FROM song_matches WHERE song_id = ? AND applied = 1').get(songId);
+  recording.genre = await genreFor(song, { recording });
+  // The file's title was wrong or missing, so it doesn't count any more
+  const tags = { ...(parse(stored?.tags) || {}), title: null, artist: null, artistList: null };
+  storeMatch(db, song, { status: 'matched', source: 'Von Hand bestätigt', recording, tags });
+  applyMatches([songId], { force: true });
+  db.prepare('UPDATE songs SET is_user_edited = 1 WHERE id = ?').run(songId);
+  return { ok: true };
 }
 
-module.exports = {
-  processSongLookup,
-  triggerLibraryAutoLookup,
-  queueSongForLookup
-};
+module.exports = { initMatches, recognizeSong, applyMatches, previewMatches, processSongLookup, chooseRecording };

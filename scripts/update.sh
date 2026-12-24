@@ -124,6 +124,15 @@ log "Updating npm dependencies..."
 cd "$INSTALL_DIR"
 npm ci --omit=dev --silent
 
+# ── fpcalc (recognizes songs by their sound), missing in older installations ──
+if ! command -v fpcalc &>/dev/null; then
+  if command -v apt-get &>/dev/null; then apt-get install -y --no-install-recommends libchromaprint-tools &>/dev/null || true
+  elif command -v dnf &>/dev/null; then dnf install -y chromaprint-tools &>/dev/null || true
+  elif command -v pacman &>/dev/null; then pacman -S --noconfirm chromaprint &>/dev/null || true
+  fi
+  command -v fpcalc &>/dev/null || warn "fpcalc (chromaprint) konnte nicht installiert werden: Lieder werden nur über Text erkannt."
+fi
+
 # ── Fix permissions ───────────────────────────────────────────────────────────
 SERVICE_USER="cumu"
 DATA_DIR=$(grep DATA_PATH "${INSTALL_DIR}/.env" 2>/dev/null | cut -d= -f2 || echo "/var/lib/cumu")

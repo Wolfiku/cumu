@@ -15,8 +15,9 @@ RUN npm ci --omit=dev
 FROM node:20-alpine AS runner
 WORKDIR /app
 
-# Install runtime tools required for audio processing (ffmpeg)
-RUN apk add --no-cache ffmpeg tini wget
+# Install runtime tools: ffmpeg (audio processing), chromaprint (fpcalc:
+# recognizes songs by their sound)
+RUN apk add --no-cache ffmpeg chromaprint tini wget
 
 ENV NODE_ENV=production
 ENV PORT=3000
