@@ -158,6 +158,20 @@ test('song recognition', { skip: !hasTools && 'ffmpeg missing' }, async t => {
     assert.deepEqual(artistNames(), ['Adel Tawil', 'Mohammed']);
   });
 
+  await t.test('song unknown everywhere: the rest of the album separates the guest too', async () => {
+    reset();
+    const tag = (title, artist) => ({ title, artist, album: 'Lieder' });
+    await upload(
+      audio(inDir('k1.mp3'), 3, tag('Lieder', 'Adel Tawil')),
+      audio(inDir('k3.mp3'), 5, tag('Weinen', 'Adel Tawil')),
+      audio(inDir('k9.mp3'), 9, tag('Neu', 'Adel Tawil & Mohammed')),
+    );
+    const neu = (await songs()).find(s => s.title === 'Neu');
+    assert.deepEqual(neu.artists.map(a => a.name), ['Adel Tawil', 'Mohammed']);
+    assert.deepEqual(artistNames(), ['Adel Tawil', 'Mohammed']);
+    assert.equal(db.prepare('SELECT COUNT(*) c FROM albums').get().c, 1);
+  });
+
   await t.test('rematch: preview changes nothing, apply repairs an old library and keeps ids, playlists and edits', async () => {
     reset();
     const f = (name, sec, tags) => { audio(path.join(music, name), sec, tags); return name; };

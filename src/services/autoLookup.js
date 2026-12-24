@@ -122,6 +122,20 @@ function loadCompanions(db, items) {
   return loadItems(db, [...ids], 1);
 }
 
+/**
+ * Songs nothing recognized and without album artist tag: the artist of their
+ * album tells that "Sido & Olexesh" on an album by Sido are two artists.
+ */
+function fillAlbumArtists(items, plans) {
+  for (const plan of plans) {
+    if (!plan.artist?.name) continue;
+    const ids = new Set(plan.songIds);
+    for (const item of items) {
+      if (!item.recording && !item.tags.albumArtist && ids.has(item.id)) item.tags = { ...item.tags, albumArtist: plan.artist.name };
+    }
+  }
+}
+
 /** The artists a song gets, or null to leave them as they are. */
 function creditsFor(item, song) {
   if (item.recording) return item.recording.credits;
@@ -140,6 +154,8 @@ function applyMatches(songIds, { force = false } = {}) {
       const song = db.prepare('SELECT is_user_edited, is_audiobook FROM songs WHERE id = ?').get(i.id);
       return !song.is_audiobook && (force || !song.is_user_edited);
     });
+    const plans = planAlbums([...items, ...loadCompanions(db, items)]);
+    fillAlbumArtists(items, plans);
     const replacedArtists = new Map();
     for (const item of items) {
       const song = getSong(db, item.id);
@@ -156,7 +172,7 @@ function applyMatches(songIds, { force = false } = {}) {
       db.prepare('DELETE FROM song_matches WHERE song_id = ? AND applied = 1').run(song.id);
       db.prepare('UPDATE song_matches SET applied = 1 WHERE song_id = ?').run(song.id);
     }
-    for (const plan of planAlbums([...items, ...loadCompanions(db, items)])) applyAlbumPlan(db, plan);
+    for (const plan of plans) applyAlbumPlan(db, plan);
     cleanupOrphanedAlbums(db);
     cleanupOrphanedArtists(db, replacedArtists);
   })();
@@ -170,7 +186,9 @@ function previewMatches(songIds) {
   const db = getDB();
   const items = loadItems(db, songIds);
   const albums = new Map();
-  for (const plan of planAlbums(items)) for (const id of plan.songIds) albums.set(id, plan);
+  const plans = planAlbums(items);
+  fillAlbumArtists(items, plans);
+  for (const plan of plans) for (const id of plan.songIds) albums.set(id, plan);
   const albumOf = db.prepare('SELECT al.title, al.is_user_edited, ar.name AS artist FROM albums al LEFT JOIN artists ar ON ar.id = al.artist_id WHERE al.id = ?');
   return items.map(item => {
     const song = getSong(db, item.id);
