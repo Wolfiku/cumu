@@ -6,6 +6,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -110,6 +111,9 @@ class LiveClient(
     val activeDeviceId: StateFlow<String?> = _activeDeviceId.asStateFlow()
     private val _party = MutableStateFlow<PartyMembership?>(null)
     val party: StateFlow<PartyMembership?> = _party.asStateFlow()
+    private val _joining = MutableStateFlow<String?>(null)
+    /** Party this phone wants to join, until the server answers. */
+    val joining: StateFlow<String?> = _joining.asStateFlow()
     private val _connected = MutableStateFlow(false)
     val connected: StateFlow<Boolean> = _connected.asStateFlow()
 
@@ -121,8 +125,8 @@ class LiveClient(
 
     private var socket: WebSocket? = null
     private var job: Job? = null
-    private var pendingJoin: String? = null
-    private val wsHttp by lazy { api.baseHttp.newBuilder().pingInterval(25, TimeUnit.SECONDS).build() }
+    private var joinTimeout: Job? = null
+    private val wsHttp by lazy { api.baseHttp.newBuilder().readTimeout(8, TimeUnit.SECONDS).pingInterval(25, TimeUnit.SECONDS).build() }
 
     /** Connects (and keeps reconnecting) while a session exists. */
     fun start() {
@@ -135,7 +139,8 @@ class LiveClient(
                 if (url != null && token != null) {
                     val wsUrl = url.replaceFirst("https://", "wss://").replaceFirst("http://", "ws://") + "?token=" + java.net.URLEncoder.encode(token, "UTF-8")
                     val closed = kotlinx.coroutines.CompletableDeferred<Unit>()
-                    socket = wsHttp.newWebSocket(Request.Builder().url(wsUrl).build(), object : WebSocketListener() {
+                    val answered = kotlinx.coroutines.CompletableDeferred<Boolean>()
+                    val ws = wsHttp.newWebSocket(Request.Builder().url(wsUrl).build(), object : WebSocketListener() {
                         // Register as a device right away, on this socket: the server's
                         // first message can arrive before [socket] is assigned
                         override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -144,12 +149,27 @@ class LiveClient(
                         }
                         override fun onMessage(webSocket: WebSocket, text: String) {
                             socket = webSocket
+                            answered.complete(true)
                             handle(text, webSocket)
                         }
-                        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { closed.complete(Unit) }
-                        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { closed.complete(Unit) }
+                        // Answer the server's close, else OkHttp keeps the dead socket "open"
+                        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                            webSocket.close(1000, null)
+                            closed.complete(Unit)
+                            answered.complete(false)
+                        }
+                        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { closed.complete(Unit); answered.complete(false) }
+                        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { closed.complete(Unit); answered.complete(false) }
                     })
-                    closed.await()
+                    socket = ws
+                    // Nothing came through (reverse proxy without WebSocket support): plain HTTP
+                    if (kotlinx.coroutines.withTimeoutOrNull(10_000) { answered.await() } == true) closed.await()
+                    else {
+                        ws.cancel()
+                        val http = HttpSocket(ws.request())
+                        socket = http
+                        try { http.run() } finally { http.cancel() }
+                    }
                     _connected.value = false
                     _devices.value = emptyList()
                     _activeDeviceId.value = null
@@ -161,13 +181,69 @@ class LiveClient(
         }
     }
 
+    /** The live connection over HTTP, see src/services/liveHttp.js. */
+    private inner class HttpSocket(private val request: Request) : WebSocket {
+        private val outbox = kotlinx.coroutines.channels.Channel<String>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+        @Volatile private var sid: String? = null
+        @Volatile private var open = true
+
+        private fun call(path: String, build: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit): JsonObject =
+            api.json.parseToJsonElement(api.postLive("/api/live/$path", buildJsonObject(build))) as JsonObject
+
+        /** Returns when the connection is over. */
+        suspend fun run() {
+            val id = runCatching { str(call("open") {}, "sid") }.getOrNull() ?: return
+            sid = id
+            val sender = scope.launch(Dispatchers.IO) {
+                // One at a time, so the messages stay in order
+                for (text in outbox) {
+                    runCatching { call("send") { put("sid", id); put("messages", kotlinx.serialization.json.JsonArray(listOf(kotlinx.serialization.json.JsonPrimitive(text)))) } }
+                }
+            }
+            try {
+                var after = 0L
+                var failures = 0
+                while (open) {
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    val r = runCatching { call("poll") { put("sid", id); put("after", after) } }.getOrNull()
+                    val messages = r?.get("messages") as? kotlinx.serialization.json.JsonArray
+                    if (r?.containsKey("closed") == true) { sid = null; return }
+                    if (messages == null) {
+                        if (++failures >= 3) return
+                        delay(1_500)
+                        continue
+                    }
+                    failures = 0
+                    after = str(r, "seq")?.toLongOrNull() ?: after
+                    if (open) messages.forEach { m -> (m as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull?.let { handle(it, this) } }
+                }
+            } finally {
+                sender.cancel()
+            }
+        }
+
+        override fun request(): Request = request
+        override fun queueSize(): Long = 0
+        override fun send(text: String): Boolean = open && outbox.trySend(text).isSuccess
+        override fun send(bytes: okio.ByteString): Boolean = false
+        override fun cancel() { open = false }
+        override fun close(code: Int, reason: String?): Boolean {
+            if (!open) return false
+            open = false
+            val id = sid ?: return true
+            scope.launch(Dispatchers.IO) { runCatching { call("close") { put("sid", id) } } }
+            return true
+        }
+    }
+
     fun stop() {
+        socket?.close(1000, "bye")
         job?.cancel()
         job = null
-        socket?.close(1000, "bye")
         socket = null
         _connected.value = false
         _party.value = null
+        joinDone()
     }
 
     fun send(type: String, extra: JsonObject = JsonObject(emptyMap())) {
@@ -187,9 +263,26 @@ class LiveClient(
 
     fun startParty() = send("party_create")
 
+    /** Joins now, or as soon as the connection is back ("hello_ok"). */
     fun joinParty(partyId: String) {
-        if (!_connected.value) { pendingJoin = partyId; start(); return }
-        send("party_join", buildJsonObject { put("partyId", partyId) })
+        _joining.value = partyId
+        joinTimeout?.cancel()
+        joinTimeout = scope.launch {
+            delay(12_000)
+            if (_joining.value == partyId) {
+                _joining.value = null
+                _notices.tryEmit("Keine Verbindung zum Server. Versuch es gleich noch einmal.")
+            }
+        }
+        if (_connected.value) sendJoin(partyId) else start()
+    }
+
+    private fun sendJoin(partyId: String) = send("party_join", buildJsonObject { put("partyId", partyId) })
+
+    /** The server answered the join. */
+    private fun joinDone() {
+        joinTimeout?.cancel()
+        _joining.value = null
     }
 
     fun leaveParty() = send("party_leave")
@@ -216,7 +309,12 @@ class LiveClient(
             "connected" -> if (!_connected.value) sendHello(ws)
             "hello_ok" -> {
                 _connected.value = true
-                pendingJoin?.let { id -> pendingJoin = null; joinParty(id) }
+                // The party ended while this phone was offline (older servers send no partyId)
+                if (_party.value != null && o.containsKey("partyId") && str(o, "partyId") == null) {
+                    _party.value = null
+                    _notices.tryEmit("Die Party ist vorbei")
+                }
+                _joining.value?.let { sendJoin(it) }
             }
             "devices" -> {
                 _devices.value = runCatching { json.decodeFromJsonElement(kotlinx.serialization.builtins.ListSerializer(LiveDevice.serializer()), o["devices"]!!) }.getOrDefault(emptyList())
@@ -231,12 +329,14 @@ class LiveClient(
             "device_command" -> _events.tryEmit(
                 LiveEvent.Command(str(o, "command") ?: return, (o["args"] as? JsonObject) ?: JsonObject(emptyMap()), str(o, "fromName") ?: ""),
             )
-            "device_error", "party_error", "party_notice" -> str(o, "message")?.let { _notices.tryEmit(it) }
+            "device_error", "party_notice" -> str(o, "message")?.let { _notices.tryEmit(it) }
+            "party_error" -> { joinDone(); str(o, "message")?.let { _notices.tryEmit(it) } }
             "party_state" -> {
                 val p = o["party"]?.let { runCatching { json.decodeFromJsonElement(Party.serializer(), it) }.getOrNull() } ?: return
                 val first = _party.value == null
                 val isHost = str(o, "role") == "host"
                 _party.value = PartyMembership(p, isHost)
+                joinDone()
                 if (first) _notices.tryEmit(if (isHost) "Party gestartet" else "Du bist in der Party von ${p.host.username}")
             }
             "party_sync" -> {

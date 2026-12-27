@@ -6012,9 +6012,7 @@ function showToast(msg) {
 
   async function openSharedItem(type, id) {
     if (type === 'party') {
-      // Joins once the device is registered on the WebSocket
-      pendingPartyJoin = id;
-      wsSend('hello', { deviceId: DEVICE_ID, name: DEVICE_NAME, kind: DEVICE_KIND });
+      joinParty(id);
       return;
     }
     if (type === 'song') {
@@ -6151,10 +6149,11 @@ function showToast(msg) {
     main.querySelector('.social-party-open')?.addEventListener('click', () => openPartyPanel());
     main.querySelector('.social-party-leave')?.addEventListener('click', () => leaveParty());
     main.querySelector('.social-friends')?.addEventListener('click', () => openFriendsModal());
-    main.querySelectorAll('.inv-party-join').forEach(b => b.addEventListener('click', async () => {
-      await CumuApi.del(`/api/shares/${b.dataset.share}`).catch(() => null);
-      openSharedItem('party', b.dataset.id);
-      setTimeout(() => { refreshInboxBadge(); if (currentPage === 'social') renderSocial(); }, 800);
+    // The server removes the invitation once this device is in the party
+    main.querySelectorAll('.inv-party-join').forEach(b => b.addEventListener('click', () => {
+      b.disabled = true;
+      b.textContent = 'Beitreten …';
+      joinParty(b.dataset.id);
     }));
     main.querySelectorAll('.inv-party-decline').forEach(b => b.addEventListener('click', async () => {
       await CumuApi.del(`/api/shares/${b.dataset.share}`).catch(() => null);
@@ -6277,7 +6276,7 @@ function showToast(msg) {
   // others mirror it ("Wiedergabe auf …") and send commands to it.
   // See src/services/live.js for the protocol.
 
-  const DEVICE_ID = (() => {
+  let DEVICE_ID = (() => {
     let id = null;
     try { id = sessionStorage.getItem('cumu_device_id'); } catch (_) {}
     if (!id) {
@@ -6301,7 +6300,8 @@ function showToast(msg) {
   let remote = null;          // { deviceId, name, state, at } while another device plays
   let party = null;           // { party, role: 'host' | 'guest' }
   let partySuggestions = 0;   // host: suggested songs waiting after the current one
-  let pendingPartyJoin = null;
+  let pendingPartyJoin = null; // party this device wants to join, until the server answers
+  let partyJoinTimer = null;
   let lastReport = 0;
   let lastReportKey = '';
 
@@ -6312,7 +6312,7 @@ function showToast(msg) {
   const otherDevices = () => liveDevices.filter(d => d.id !== DEVICE_ID);
   const deviceIcon = (d) => (d.kind === 'android' || d.kind === 'mobile-web') ? 'smartphone' : 'computer';
 
-  function wsSend(type, payload = {}) { CumuApi.wsPush(type, payload); }
+  function wsSend(type, payload = {}) { return CumuApi.wsPush(type, payload); }
 
   function sendCommand(target, command, args = {}) { wsSend('device_command', { target, command, args }); }
 
@@ -6567,20 +6567,36 @@ function showToast(msg) {
     if (isRemote()) { showToast(`Starte die Party auf ${remote.name} oder hol die Wiedergabe erst hierher`); return; }
     if (!currentSong) { showToast('Starte zuerst einen Song, dann die Party'); return; }
     reportState(true);
-    wsSend('party_create');
+    if (!wsSend('party_create')) { showToast(NO_LIVE); CumuApi.connectWs(); }
   }
+
+  const NO_LIVE = 'Keine Verbindung zum Server. Versuch es gleich noch einmal.';
 
   function joinParty(partyId) {
     if (!partyId) return;
-    if (isRemote()) leaveRemote();
-    wsSend('party_join', { partyId });
+    pendingPartyJoin = partyId;
+    clearTimeout(partyJoinTimer);
+    partyJoinTimer = setTimeout(() => { if (pendingPartyJoin) { showToast(NO_LIVE); partyJoinDone(true); } }, 12000);
+    // hello first: party_join follows on hello_ok, when the device is known.
+    // Without a connection "connected" says hello.
+    if (!sayHello()) CumuApi.connectWs();
   }
+
+  /** The server answered the join (or nothing came). */
+  function partyJoinDone(failed = false) {
+    if (!pendingPartyJoin) return;
+    pendingPartyJoin = null;
+    clearTimeout(partyJoinTimer);
+    if (failed && currentPage === 'social') { refreshInboxBadge(); renderSocial(); }
+  }
+
+  function sayHello() { return wsSend('hello', { deviceId: DEVICE_ID, name: DEVICE_NAME, kind: DEVICE_KIND }); }
 
   function leaveParty() {
     if (!party) return;
     const host = party.role === 'host';
     if (host && !confirm('Party für alle beenden?')) return;
-    wsSend('party_leave');
+    if (!wsSend('party_leave')) showToast(NO_LIVE);
   }
 
   function suggestToParty(song) {
@@ -6695,7 +6711,9 @@ function showToast(msg) {
       showToast(msg.role === 'host' ? 'Party gestartet' : `Du bist in der Party von ${msg.party.host.username}`);
       if (msg.role === 'guest' && remote) leaveRemote();
     }
+    partyJoinDone();
     updateLiveUI();
+    if (currentPage === 'social') renderSocial();
     if (document.getElementById('partyModal')?.style.display === 'flex') openPartyPanel();
   }
 
@@ -6704,6 +6722,7 @@ function showToast(msg) {
     partySuggestions = 0;
     showToast(msg.reason || 'Die Party ist vorbei');
     updateLiveUI();
+    if (currentPage === 'social') renderSocial();
     const m = document.getElementById('partyModal');
     if (m) m.style.display = 'none';
   }
@@ -6772,10 +6791,22 @@ function showToast(msg) {
 
   function handleLiveMessage(msg) {
     switch (msg.type) {
-      case 'connected': wsSend('hello', { deviceId: DEVICE_ID, name: DEVICE_NAME, kind: DEVICE_KIND }); return true;
+      case 'connected': sayHello(); return true;
+      case 'ws_closed':
+        // 4002: another tab uses this device id (a duplicated tab copies it)
+        if (msg.code === 4002) {
+          DEVICE_ID = 'web-' + Math.random().toString(36).slice(2, 10);
+          try { sessionStorage.setItem('cumu_device_id', DEVICE_ID); } catch (_) {}
+        }
+        return true;
       case 'hello_ok':
+        // The party ended while this device was offline
+        if (party && msg.partyId === null) handlePartyEnded({});
         reportState(true);
-        if (pendingPartyJoin) { const id = pendingPartyJoin; pendingPartyJoin = null; joinParty(id); }
+        if (pendingPartyJoin) {
+          if (isRemote()) leaveRemote();
+          wsSend('party_join', { partyId: pendingPartyJoin });
+        }
         return true;
       case 'devices': handleDevices(msg); return true;
       case 'device_state': handleDeviceState(msg); return true;
@@ -6785,8 +6816,11 @@ function showToast(msg) {
       case 'party_sync': handlePartySync(msg); return true;
       case 'party_queue_add': handlePartyQueueAdd(msg); return true;
       case 'party_ended': handlePartyEnded(msg); return true;
-      case 'party_left': party = null; updateLiveUI(); showToast('Party verlassen'); return true;
-      case 'party_error': showToast(msg.message); return true;
+      case 'party_left':
+        party = null; updateLiveUI(); showToast('Party verlassen');
+        if (currentPage === 'social') renderSocial();
+        return true;
+      case 'party_error': showToast(msg.message); partyJoinDone(true); return true;
       case 'party_notice': showToast(msg.message); return true;
       default: return false;
     }

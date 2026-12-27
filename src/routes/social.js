@@ -17,6 +17,9 @@ function notify(userId, payload) {
   try { require('../websocket').pushToUser(userId, payload); } catch (_) {}
 }
 
+// Live connection without WebSocket
+require('../services/liveHttp').register(router);
+
 // ── Name suggestions (sharing / inviting) ─────────────────────────────────
 router.get('/users/suggest', requireAuth, (req, res) => {
   res.json(social.suggestUsers(getDB(), req.user.id, req.query.q));

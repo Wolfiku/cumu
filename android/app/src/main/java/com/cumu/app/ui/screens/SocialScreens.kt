@@ -134,6 +134,13 @@ fun SocialScreen() {
     val scope = rememberCoroutineScope()
     val loader = rememberLoad { app.repo.social() to runCatching { app.repo.discoverPlaylists() }.getOrDefault(emptyList()) }
     val party by app.live.party.collectAsState()
+    val joining by app.live.joining.collectAsState()
+    // The join was answered: joined (the server removed the invitation) or the party is over
+    var wasJoining by remember { mutableStateOf(false) }
+    LaunchedEffect(joining) {
+        if (wasJoining && joining == null) loader.reload()
+        wasJoining = joining != null
+    }
     var showParty by remember { mutableStateOf(false) }
     var showFriends by remember { mutableStateOf(false) }
     LaunchedEffect(loader.state) {
@@ -189,8 +196,8 @@ fun SocialScreen() {
                             icon = { Box(Modifier.size(52.dp).clip(RoundedCornerShape(10.dp)).background(PartyPink), contentAlignment = Alignment.Center) { Icon(Icons.Rounded.Celebration, null, tint = Color.White) } },
                             line1 = "${it.fromUsername} lädt dich zur Listening Party ein · ${timeAgo(it.createdAt)}",
                             title = it.title, sub = it.message?.let { m -> "„$m“" },
-                            accept = "Beitreten", acceptColor = PartyPink,
-                            onAccept = { act { app.repo.deleteShare(it.id); app.live.joinParty(it.itemId) } },
+                            accept = if (joining == it.itemId) "Beitreten …" else "Beitreten", acceptColor = PartyPink,
+                            onAccept = { if (joining == null) app.live.joinParty(it.itemId) },
                             onDecline = { act { app.repo.deleteShare(it.id) } },
                         )
                     }

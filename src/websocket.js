@@ -42,13 +42,66 @@ function broadcast(userId, payload, excludeSocket) {
   }
 }
 
+// ── One client (WebSocket, or HTTP: src/services/liveHttp.js) ───────────────
+
+function joinRoom(userId, ws) {
+  if (!rooms.has(userId)) rooms.set(userId, new Set());
+  rooms.get(userId).add(ws);
+  ws.send(JSON.stringify({ type: 'connected', userId }));
+}
+
+function handleMessage(userId, ws, raw) {
+  let msg;
+  try { msg = JSON.parse(raw); } catch { return; }
+  if (!msg || typeof msg !== 'object') return;
+
+  // Accept ping messages
+  if (msg.type === 'ping') {
+    ws.send(JSON.stringify({ type: 'pong' }));
+    return;
+  }
+
+  // Devices and listening parties (src/services/live.js)
+  if (require('./services/live').onMessage(getDB(), userId, ws, msg)) return;
+
+  // Accept state_update messages: broadcast to other clients
+  if (msg.type === 'state_update' && msg.state) {
+    broadcast(userId, { type: 'state_update', state: msg.state }, ws);
+  }
+}
+
+function leaveRoom(userId, ws, code, reason) {
+  const bye = code === 1000 && reason === 'bye';
+  try { require('./services/live').onClose(getDB(), userId, ws, bye); } catch (e) { console.error('[ws] live close error:', e.message); }
+  const room = rooms.get(userId);
+  if (room) {
+    room.delete(ws);
+    if (room.size === 0) rooms.delete(userId);
+  }
+}
+
 function createWsServer(httpServer) {
   const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
   // HTTP server errors (e.g. listen failures) are re-emitted here; server.js
   // handles them, so don't let them crash the process as unhandled events
   wss.on('error', () => {});
 
+  // Reverse proxies close a WebSocket that is silent for a while (nginx: 60 s),
+  // and a client that vanished never says so: ping everyone, drop the dead
+  const heartbeat = setInterval(() => {
+    for (const ws of wss.clients) {
+      if (ws._cumuAlive === false) { ws.terminate(); continue; }
+      ws._cumuAlive = false;
+      try { ws.ping(); } catch (_) {}
+    }
+  }, 25 * 1000);
+  heartbeat.unref();
+  wss.on('close', () => clearInterval(heartbeat));
+
   wss.on('connection', (ws, req) => {
+    ws._cumuAlive = true;
+    ws.on('pong', () => { ws._cumuAlive = true; });
+
     // Parse token from query string
     const url  = new URL(req.url, `http://${req.headers.host}`);
     const token = url.searchParams.get('token');
@@ -60,39 +113,14 @@ function createWsServer(httpServer) {
       return;
     }
 
-    // Join room
-    if (!rooms.has(userId)) rooms.set(userId, new Set());
-    rooms.get(userId).add(ws);
-
-    ws.send(JSON.stringify({ type: 'connected', userId }));
+    joinRoom(userId, ws);
 
     ws.on('message', (raw) => {
-      let msg;
-      try { msg = JSON.parse(raw.toString()); } catch { return; }
-
-      // Accept ping messages
-      if (msg.type === 'ping') {
-        ws.send(JSON.stringify({ type: 'pong' }));
-        return;
-      }
-
-      // Devices and listening parties (src/services/live.js)
-      if (require('./services/live').onMessage(getDB(), userId, ws, msg)) return;
-
-      // Accept state_update messages: broadcast to other clients
-      if (msg.type === 'state_update' && msg.state) {
-        broadcast(userId, { type: 'state_update', state: msg.state }, ws);
-      }
+      ws._cumuAlive = true;
+      handleMessage(userId, ws, raw.toString());
     });
 
-    ws.on('close', () => {
-      try { require('./services/live').onClose(getDB(), userId, ws); } catch (e) { console.error('[ws] live close error:', e.message); }
-      const room = rooms.get(userId);
-      if (room) {
-        room.delete(ws);
-        if (room.size === 0) rooms.delete(userId);
-      }
-    });
+    ws.on('close', (code, reason) => leaveRoom(userId, ws, code, String(reason)));
 
     ws.on('error', (err) => {
       console.error('[ws] error for user', userId, err.message);
@@ -115,4 +143,4 @@ function pushToUser(userId, payload) {
   broadcast(userId, payload, null);
 }
 
-module.exports = { createWsServer, pushStateUpdate, pushToUser };
+module.exports = { createWsServer, joinRoom, leaveRoom, handleMessage, pushStateUpdate, pushToUser };
