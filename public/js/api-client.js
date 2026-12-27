@@ -301,22 +301,100 @@ const CumuApi = (() => {
 
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${protocol}//${location.host}/ws?token=${encodeURIComponent(token)}`);
+    let answered = false; // the server's first message ("connected") came through
+    const giveUp = setTimeout(() => { if (!answered) ws.close(); }, 8000);
     _ws = ws;
-
     ws.addEventListener('message', (e) => {
-      let msg;
-      try { msg = JSON.parse(e.data); } catch { return; }
-      _wsListeners.forEach(fn => fn(msg));
+      answered = true;
+      clearTimeout(giveUp);
+      wsReceive(e.data);
     });
-
     ws.addEventListener('close', (e) => {
-      if (_ws !== ws) return; // an old connection, there is a newer one
-      _ws = null;
-      _wsListeners.forEach(fn => fn({ type: 'ws_closed', code: e.code }));
-      if (isLoggedIn()) scheduleWsReconnect(2000);
+      clearTimeout(giveUp);
+      // Never got through (reverse proxy without WebSocket support): plain HTTP
+      if (!answered && _ws === ws) { _ws = httpSocket(); return; }
+      wsClosed(ws, e.code);
     });
-
     ws.addEventListener('error', () => {});
+  }
+
+  function wsReceive(data) {
+    let msg;
+    try { msg = JSON.parse(data); } catch { return; }
+    _wsListeners.forEach(fn => fn(msg));
+  }
+
+  function wsClosed(ws, code) {
+    if (_ws !== ws) return; // an old connection, there is a newer one
+    _ws = null;
+    _wsListeners.forEach(fn => fn({ type: 'ws_closed', code }));
+    if (isLoggedIn()) scheduleWsReconnect(2000);
+  }
+
+  /**
+   * The live connection over HTTP (src/services/liveHttp.js), with the parts
+   * of a WebSocket that are used here: readyState, send, close.
+   */
+  function httpSocket() {
+    let sid = null;
+    let outbox = [];
+    let sending = false;
+    const s = {
+      readyState: 0,
+      send(data) { outbox.push(data); flush(); },
+      close() {
+        if (s.readyState === 3) return;
+        s.readyState = 3;
+        if (sid) post('/api/live/close', { sid }).catch(() => {});
+      },
+    };
+    const end = (code) => {
+      if (s.readyState === 3) return;
+      s.readyState = 3;
+      wsClosed(s, code);
+    };
+    const wait = (ms) => new Promise(r => setTimeout(r, ms));
+
+    // One request at a time, so the messages stay in order
+    async function flush() {
+      if (sending) return;
+      sending = true;
+      while (outbox.length && s.readyState === 1) {
+        const messages = outbox;
+        outbox = [];
+        try {
+          const r = await post('/api/live/send', { sid, messages });
+          if (r.closed) end(r.closed);
+        } catch (_) { end(1006); }
+      }
+      sending = false;
+    }
+
+    (async () => {
+      try {
+        sid = (await post('/api/live/open', {})).sid;
+      } catch (_) {}
+      if (s.readyState === 3) { if (sid) post('/api/live/close', { sid }).catch(() => {}); return; }
+      if (!sid) { end(1006); return; }
+      s.readyState = 1;
+      let after = 0;
+      let failures = 0;
+      while (s.readyState === 1) {
+        try {
+          const r = await post('/api/live/poll', { sid, after });
+          if (s.readyState !== 1) return;
+          if (r.closed) { end(r.closed); return; }
+          if (!Array.isArray(r.messages)) throw new Error('no live answer');
+          failures = 0;
+          after = r.seq;
+          r.messages.forEach(wsReceive);
+        } catch (_) {
+          if (++failures >= 3) { end(1006); return; }
+          await wait(1500);
+        }
+      }
+    })();
+    return s;
   }
 
   function disconnectWs() {

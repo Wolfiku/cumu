@@ -401,6 +401,9 @@ class ApiClient(private val context: Context, private val sessions: SessionStore
         online { execute(Request.Builder().url(url(path)).delete().build()) }
     }
 
+    /** For the live connection: no offline mode, no cache. Blocking. */
+    fun postLive(path: String, body: JsonObject): String = execute(postJson(url(path), body))
+
     private fun execute(req: Request): String = http.newCall(req).execute().use { res ->
         val text = res.body?.string().orEmpty()
         if (!res.isSuccessful) {

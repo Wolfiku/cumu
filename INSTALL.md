@@ -103,6 +103,24 @@ The installer detects the NAS, suggests suitable data and music folders, and sta
 
 TrueNAS CORE (FreeBSD) is not supported. The image is available for x86_64 and arm64; older 32-bit ARM NAS models can't run it.
 
+### Behind a reverse proxy
+
+cumu needs only its one port (3000). Devices and listening parties use a WebSocket on the same port at `/ws`. If the proxy does not pass WebSockets on, cumu falls back to plain HTTP by itself, but the WebSocket is faster. nginx:
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:3000;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
+Nginx Proxy Manager: switch on "Websockets Support" for the host. Synology reverse proxy: "Custom Header" → "Create" → "WebSocket". Caddy and Traefik pass WebSockets on without settings.
+
 ---
 
 ## 📦 3. Debian Package (`.deb`)
