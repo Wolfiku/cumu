@@ -48,7 +48,22 @@ function createWsServer(httpServer) {
   // handles them, so don't let them crash the process as unhandled events
   wss.on('error', () => {});
 
+  // Reverse proxies close a WebSocket that is silent for a while (nginx: 60 s),
+  // and a client that vanished never says so: ping everyone, drop the dead
+  const heartbeat = setInterval(() => {
+    for (const ws of wss.clients) {
+      if (ws._cumuAlive === false) { ws.terminate(); continue; }
+      ws._cumuAlive = false;
+      try { ws.ping(); } catch (_) {}
+    }
+  }, 25 * 1000);
+  heartbeat.unref();
+  wss.on('close', () => clearInterval(heartbeat));
+
   wss.on('connection', (ws, req) => {
+    ws._cumuAlive = true;
+    ws.on('pong', () => { ws._cumuAlive = true; });
+
     // Parse token from query string
     const url  = new URL(req.url, `http://${req.headers.host}`);
     const token = url.searchParams.get('token');
@@ -67,6 +82,7 @@ function createWsServer(httpServer) {
     ws.send(JSON.stringify({ type: 'connected', userId }));
 
     ws.on('message', (raw) => {
+      ws._cumuAlive = true;
       let msg;
       try { msg = JSON.parse(raw.toString()); } catch { return; }
 
@@ -85,8 +101,9 @@ function createWsServer(httpServer) {
       }
     });
 
-    ws.on('close', () => {
-      try { require('./services/live').onClose(getDB(), userId, ws); } catch (e) { console.error('[ws] live close error:', e.message); }
+    ws.on('close', (code, reason) => {
+      const bye = code === 1000 && String(reason) === 'bye';
+      try { require('./services/live').onClose(getDB(), userId, ws, bye); } catch (e) { console.error('[ws] live close error:', e.message); }
       const room = rooms.get(userId);
       if (room) {
         room.delete(ws);

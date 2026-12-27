@@ -16,7 +16,8 @@
  *   the host's state is forwarded to them as `party_sync`. Guests can
  *   suggest songs (`party_queue_add`), the host's device adds them.
  *   Parties live in memory: they end when the host leaves or the server
- *   restarts.
+ *   restarts. A device whose connection drops (reverse proxy timeout, WiFi
+ *   to mobile data, page reload) keeps its place for PARTY_GRACE_MS.
  *
  * Nothing here is stored in the database.
  */
@@ -33,6 +34,10 @@ const active = new Map();
 const parties = new Map();
 /** "userId:deviceId" -> partyId */
 const partyOf = new Map();
+
+/** "userId:deviceId" -> timer that takes a disconnected device out of its party */
+const graceTimers = new Map();
+const PARTY_GRACE_MS = Number(process.env.PARTY_GRACE_MS) || 2 * 60 * 1000;
 
 const key = (userId, deviceId) => `${userId}:${deviceId}`;
 
@@ -88,11 +93,16 @@ function hello(db, userId, ws, msg) {
     connectedAt: Date.now(),
   });
   ws._cumuDevice = { userId, deviceId: id };
-  send(ws, { type: 'hello_ok', deviceId: id });
+  cancelGrace(userId, id);
+  const party = parties.get(partyOf.get(key(userId, id)));
+  // partyId: a client that still shows a party that is over drops it
+  send(ws, { type: 'hello_ok', deviceId: id, partyId: party ? party.id : null });
   broadcastDevices(userId);
   // Back in a party after a reconnect
-  const pid = partyOf.get(key(userId, id));
-  if (pid && parties.has(pid)) sendPartyState(db, parties.get(pid), id === parties.get(pid).hostDevice && userId === parties.get(pid).hostUser);
+  if (party) {
+    sendPartyState(db, party);
+    if (party.guests.has(key(userId, id))) sendPartySync(ws, party);
+  }
 }
 
 function deviceState(db, userId, ws, msg) {
@@ -164,6 +174,17 @@ function partyPublic(db, party) {
   };
 }
 
+/** The host's playback for one guest. */
+function sendPartySync(ws, party) {
+  if (party.state) send(ws, { type: 'party_sync', partyId: party.id, state: party.state, at: party.stateAt, serverNow: Date.now() });
+}
+
+function cancelGrace(userId, deviceId) {
+  const k = key(userId, deviceId);
+  clearTimeout(graceTimers.get(k));
+  graceTimers.delete(k);
+}
+
 /** Sends the party (members, state) to host and all guests. */
 function sendPartyState(db, party) {
   const pub = partyPublic(db, party);
@@ -222,10 +243,16 @@ function partyJoin(db, userId, ws, msg) {
   party.guests.set(key(userId, me.deviceId), { userId, deviceId: me.deviceId, username: username(db, userId), joinedAt: Date.now() });
   partyOf.set(key(userId, me.deviceId), party.id);
   sendPartyState(db, party);
-  if (party.state) send(ws, { type: 'party_sync', partyId: party.id, state: party.state, at: party.stateAt, serverNow: Date.now() });
+  sendPartySync(ws, party);
+  // The invitation is used up only now that the device really is in the party
+  const social = require('./social');
+  if (social.deletePartyInvitations(db, userId, party.id)) {
+    require('../websocket').pushToUser(userId, { type: 'friend_update', count: social.socialCount(db, userId) });
+  }
 }
 
 function leave(db, userId, deviceId) {
+  cancelGrace(userId, deviceId);
   const pid = partyOf.get(key(userId, deviceId));
   const party = pid && parties.get(pid);
   partyOf.delete(key(userId, deviceId));
@@ -303,6 +330,10 @@ function partyInfo(partyId) {
 
 /** Returns true when the message was a live message. */
 function onMessage(db, userId, ws, msg) {
+  if (/^party_/.test(msg.type) && !ws._cumuDevice) {
+    send(ws, { type: 'party_error', message: 'Die Verbindung wird noch aufgebaut. Versuch es gleich noch einmal.' });
+    return true;
+  }
   switch (msg.type) {
     case 'hello': hello(db, userId, ws, msg); return true;
     case 'device_state': deviceState(db, userId, ws, msg); return true;
@@ -318,7 +349,8 @@ function onMessage(db, userId, ws, msg) {
   }
 }
 
-function onClose(db, userId, ws) {
+/** `bye`: the client disconnected on purpose (signed out). */
+function onClose(db, userId, ws, bye = false) {
   const me = ws._cumuDevice;
   if (!me) return;
   const m = devices.get(userId);
@@ -327,7 +359,17 @@ function onClose(db, userId, ws) {
   m.delete(me.deviceId);
   if (!m.size) devices.delete(userId);
   if (active.get(userId) === me.deviceId) active.delete(userId);
-  leave(db, userId, me.deviceId);
+  if (bye) {
+    leave(db, userId, me.deviceId);
+  } else if (partyOf.has(key(userId, me.deviceId))) {
+    // Most dropped connections are back within seconds: keep the place
+    cancelGrace(userId, me.deviceId);
+    const t = setTimeout(() => {
+      try { leave(db, userId, me.deviceId); } catch (e) { console.error('[ws] party leave error:', e.message); }
+    }, PARTY_GRACE_MS);
+    t.unref();
+    graceTimers.set(key(userId, me.deviceId), t);
+  }
   broadcastDevices(userId);
 }
 

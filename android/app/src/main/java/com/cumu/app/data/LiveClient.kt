@@ -110,6 +110,9 @@ class LiveClient(
     val activeDeviceId: StateFlow<String?> = _activeDeviceId.asStateFlow()
     private val _party = MutableStateFlow<PartyMembership?>(null)
     val party: StateFlow<PartyMembership?> = _party.asStateFlow()
+    private val _joining = MutableStateFlow<String?>(null)
+    /** Party this phone wants to join, until the server answers. */
+    val joining: StateFlow<String?> = _joining.asStateFlow()
     private val _connected = MutableStateFlow(false)
     val connected: StateFlow<Boolean> = _connected.asStateFlow()
 
@@ -121,7 +124,7 @@ class LiveClient(
 
     private var socket: WebSocket? = null
     private var job: Job? = null
-    private var pendingJoin: String? = null
+    private var joinTimeout: Job? = null
     private val wsHttp by lazy { api.baseHttp.newBuilder().pingInterval(25, TimeUnit.SECONDS).build() }
 
     /** Connects (and keeps reconnecting) while a session exists. */
@@ -146,6 +149,11 @@ class LiveClient(
                             socket = webSocket
                             handle(text, webSocket)
                         }
+                        // Answer the server's close, else OkHttp keeps the dead socket "open"
+                        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                            webSocket.close(1000, null)
+                            closed.complete(Unit)
+                        }
                         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { closed.complete(Unit) }
                         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { closed.complete(Unit) }
                     })
@@ -168,6 +176,7 @@ class LiveClient(
         socket = null
         _connected.value = false
         _party.value = null
+        joinDone()
     }
 
     fun send(type: String, extra: JsonObject = JsonObject(emptyMap())) {
@@ -187,9 +196,26 @@ class LiveClient(
 
     fun startParty() = send("party_create")
 
+    /** Joins now, or as soon as the connection is back ("hello_ok"). */
     fun joinParty(partyId: String) {
-        if (!_connected.value) { pendingJoin = partyId; start(); return }
-        send("party_join", buildJsonObject { put("partyId", partyId) })
+        _joining.value = partyId
+        joinTimeout?.cancel()
+        joinTimeout = scope.launch {
+            delay(12_000)
+            if (_joining.value == partyId) {
+                _joining.value = null
+                _notices.tryEmit("Keine Verbindung zum Server. Versuch es gleich noch einmal.")
+            }
+        }
+        if (_connected.value) sendJoin(partyId) else start()
+    }
+
+    private fun sendJoin(partyId: String) = send("party_join", buildJsonObject { put("partyId", partyId) })
+
+    /** The server answered the join. */
+    private fun joinDone() {
+        joinTimeout?.cancel()
+        _joining.value = null
     }
 
     fun leaveParty() = send("party_leave")
@@ -216,7 +242,12 @@ class LiveClient(
             "connected" -> if (!_connected.value) sendHello(ws)
             "hello_ok" -> {
                 _connected.value = true
-                pendingJoin?.let { id -> pendingJoin = null; joinParty(id) }
+                // The party ended while this phone was offline (older servers send no partyId)
+                if (_party.value != null && o.containsKey("partyId") && str(o, "partyId") == null) {
+                    _party.value = null
+                    _notices.tryEmit("Die Party ist vorbei")
+                }
+                _joining.value?.let { sendJoin(it) }
             }
             "devices" -> {
                 _devices.value = runCatching { json.decodeFromJsonElement(kotlinx.serialization.builtins.ListSerializer(LiveDevice.serializer()), o["devices"]!!) }.getOrDefault(emptyList())
@@ -231,12 +262,14 @@ class LiveClient(
             "device_command" -> _events.tryEmit(
                 LiveEvent.Command(str(o, "command") ?: return, (o["args"] as? JsonObject) ?: JsonObject(emptyMap()), str(o, "fromName") ?: ""),
             )
-            "device_error", "party_error", "party_notice" -> str(o, "message")?.let { _notices.tryEmit(it) }
+            "device_error", "party_notice" -> str(o, "message")?.let { _notices.tryEmit(it) }
+            "party_error" -> { joinDone(); str(o, "message")?.let { _notices.tryEmit(it) } }
             "party_state" -> {
                 val p = o["party"]?.let { runCatching { json.decodeFromJsonElement(Party.serializer(), it) }.getOrNull() } ?: return
                 val first = _party.value == null
                 val isHost = str(o, "role") == "host"
                 _party.value = PartyMembership(p, isHost)
+                joinDone()
                 if (first) _notices.tryEmit(if (isHost) "Party gestartet" else "Du bist in der Party von ${p.host.username}")
             }
             "party_sync" -> {

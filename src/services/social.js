@@ -227,6 +227,11 @@ function deleteShare(db, userId, shareId) {
   db.prepare('DELETE FROM shares WHERE id = ? AND to_user = ?').run(shareId, userId);
 }
 
+/** Takes the invitations to a party out of the inbox (the user joined). */
+function deletePartyInvitations(db, userId, partyId) {
+  return db.prepare("DELETE FROM shares WHERE to_user = ? AND item_type = 'party' AND item_id = ?").run(userId, partyId).changes > 0;
+}
+
 // ── Friends ─────────────────────────────────────────────────────────────────
 
 function friendsOf(db, userId) {
@@ -306,6 +311,6 @@ function forgetUser(db, userId) {
 
 module.exports = {
   PRIVACY_KEYS, ITEM_TYPES, initSocial, getPrivacy, setPrivacy, isBlocked, blockUser, unblockUser, blockedUsers,
-  suggestUsers, userByName, refusal, itemInfo, createShare, inbox, unreadCount, markRead, deleteShare, forgetUser,
+  suggestUsers, userByName, refusal, itemInfo, createShare, inbox, unreadCount, markRead, deleteShare, deletePartyInvitations, forgetUser,
   friendsOf, requestFriend, acceptFriend, removeFriend, socialOverview, socialCount,
 };

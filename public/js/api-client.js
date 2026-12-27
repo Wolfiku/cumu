@@ -144,7 +144,15 @@ const CumuApi = (() => {
     return { ok: true, username: me.username, role: me.role, theme: me.theme };
   }
 
-  async function refreshTokens() {
+  // Requests and the WebSocket may need a fresh token at the same moment; the
+  // refresh token works only once, so they share one refresh
+  let _refreshing = null;
+  function refreshTokens() {
+    if (!_refreshing) _refreshing = doRefreshTokens().finally(() => { _refreshing = null; });
+    return _refreshing;
+  }
+
+  async function doRefreshTokens() {
     const refresh = getRefreshToken();
     if (!refresh) throw new Error('No refresh token');
 
@@ -158,6 +166,9 @@ const CumuApi = (() => {
         client_secret: CUMU_CLIENT_SECRET,
       }),
     });
+
+    // Server restarting behind a proxy: the session is still good
+    if (res.status >= 500) throw new Error(`Server-Fehler (HTTP ${res.status})`);
 
     let data;
     try {
@@ -272,33 +283,47 @@ const CumuApi = (() => {
 
   // ── WebSocket ──────────────────────────────────────────────────────────────
 
-  function connectWs() {
+  function scheduleWsReconnect(ms) {
+    clearTimeout(_wsReconnectTimer);
+    _wsReconnectTimer = setTimeout(connectWs, ms);
+  }
+
+  async function connectWs() {
     if (_ws && _ws.readyState <= 1) return;
+    clearTimeout(_wsReconnectTimer);
+    // An expired token would be refused again and again
+    if (isTokenExpired() && getRefreshToken()) {
+      try { await refreshTokens(); } catch { if (isLoggedIn()) scheduleWsReconnect(5000); return; }
+      if (_ws && _ws.readyState <= 1) return; // connected meanwhile
+    }
     const token = getAccessToken();
     if (!token) return;
 
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    _ws = new WebSocket(`${protocol}//${location.host}/ws?token=${encodeURIComponent(token)}`);
+    const ws = new WebSocket(`${protocol}//${location.host}/ws?token=${encodeURIComponent(token)}`);
+    _ws = ws;
 
-    _ws.addEventListener('message', (e) => {
+    ws.addEventListener('message', (e) => {
       let msg;
       try { msg = JSON.parse(e.data); } catch { return; }
       _wsListeners.forEach(fn => fn(msg));
     });
 
-    _ws.addEventListener('close', () => {
+    ws.addEventListener('close', (e) => {
+      if (_ws !== ws) return; // an old connection, there is a newer one
       _ws = null;
-      if (isLoggedIn()) {
-        _wsReconnectTimer = setTimeout(connectWs, 5000);
-      }
+      _wsListeners.forEach(fn => fn({ type: 'ws_closed', code: e.code }));
+      if (isLoggedIn()) scheduleWsReconnect(2000);
     });
 
-    _ws.addEventListener('error', () => {});
+    ws.addEventListener('error', () => {});
   }
 
   function disconnectWs() {
     clearTimeout(_wsReconnectTimer);
-    if (_ws) { _ws.close(); _ws = null; }
+    const ws = _ws;
+    _ws = null;
+    if (ws) ws.close(1000, 'bye');
   }
 
   function onWsMessage(fn) {
@@ -306,10 +331,11 @@ const CumuApi = (() => {
     return () => _wsListeners.delete(fn);
   }
 
+  /** Returns false when there is no connection (nothing was sent). */
   function wsPush(type, payload) {
-    if (_ws && _ws.readyState === 1) {
-      _ws.send(JSON.stringify({ type, ...payload }));
-    }
+    if (!_ws || _ws.readyState !== 1) return false;
+    _ws.send(JSON.stringify({ type, ...payload }));
+    return true;
   }
 
   // Public API
