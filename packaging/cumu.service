@@ -17,8 +17,11 @@ SyslogIdentifier=cumu
 
 # Security hardening
 NoNewPrivileges=yes
-ProtectSystem=strict
-ReadWritePaths=/opt/cumu /var/lib/cumu
+# The music folder can be changed in cumu at any time, so it must not be tied to
+# this file: "full" keeps the system folders read-only but not the music folder,
+# and "-" means a missing folder does not stop the service from starting.
+ProtectSystem=full
+ReadWritePaths=-/opt/cumu -/var/lib/cumu
 PrivateTmp=yes
 
 [Install]

@@ -6,7 +6,8 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "nodemon src/server.js",
-    "setup": "node src/setup.js"
+    "setup": "node src/setup.js",
+    "postinstall": "node -e \"try{require('./scripts/postinstall.js')}catch{}\""
   },
   "dependencies": {
     "express": "^4.18.2",

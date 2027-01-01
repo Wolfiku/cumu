@@ -9,6 +9,7 @@
 #   cumu-update
 #   cumu-update --restart         # restart the service even if already up-to-date
 #   cumu-update --silent          # silent mode for background cronjobs
+#   cumu-update --repair-service  # only repair the systemd service, no update
 # ─────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
@@ -22,6 +23,8 @@ INSTALL_DIR="/opt/cumu"
 REPO="https://github.com/Wolfiku/cumu"
 FORCE_RESTART=false
 SILENT_MODE=false
+REPAIR_ONLY=false
+UNIT_FILE="/etc/systemd/system/cumu.service"
 
 log()   { [[ "$SILENT_MODE" == false ]] && echo -e "${GREEN}[cumu-update]${NC} $*" || true; }
 warn()  { [[ "$SILENT_MODE" == false ]] && echo -e "${YELLOW}[warn]${NC} $*" || true; }
@@ -36,9 +39,35 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --restart) FORCE_RESTART=true; shift ;;
     --silent)  SILENT_MODE=true;  shift ;;
+    --repair-service) REPAIR_ONLY=true; shift ;;
     *) warn "Unknown argument: $1"; shift ;;
   esac
 done
+
+# ── Repair the systemd service ────────────────────────────────────────────────
+# Services installed up to v0.8.2 listed the music folder of the installation in
+# ReadWritePaths. After the folder was changed in cumu and the old one deleted or
+# unmounted, systemd refused to start cumu (status=226/NAMESPACE), and the new
+# folder was read-only. "-" ignores missing folders; ProtectSystem=full makes any
+# music folder usable (file permissions still apply).
+repair_service() {
+  [[ -f "$UNIT_FILE" ]] || return 0
+  local fixed
+  fixed="$(sed -E -e '/^ReadWritePaths=/ s#([= ]"?)(\+?/)#\1-\2#g' \
+                  -e 's/^ProtectSystem=strict[[:space:]]*$/ProtectSystem=full/' "$UNIT_FILE")"
+  [[ "$fixed" != "$(cat "$UNIT_FILE")" ]] || return 0
+  printf '%s\n' "$fixed" > "$UNIT_FILE"
+  systemctl daemon-reload || true
+  log "Repaired the service: a changed music folder no longer stops cumu from starting."
+  # Stuck in the failed start loop: start it now. A service that was stopped on
+  # purpose (or by a running update) stays stopped.
+  case "$(systemctl is-active cumu 2>/dev/null || true)" in
+    failed|activating) systemctl restart cumu || true ;;
+  esac
+}
+
+repair_service
+[[ "$REPAIR_ONLY" == true ]] && exit 0
 
 # ── Check current version ─────────────────────────────────────────────────────
 CURRENT_VERSION=$(node -p "require('${INSTALL_DIR}/package.json').version" 2>/dev/null || echo "0.0.0")
