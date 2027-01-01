@@ -46,6 +46,25 @@ function getScanPath() {
   if (cfg.musicPathChosen === true && cfg.musicPath) return cfg.musicPath;
   return process.env.MUSIC_PATH || cfg.musicPath || path.join(process.cwd(), 'music');
 }
+// The settings page of versions before 0.4.5 did not mark the folder as chosen,
+// so after a restart the scanner went back to MUSIC_PATH. Repaired on startup,
+// but only when it is clear which folder is meant: MUSIC_PATH is gone or empty
+// and the configured folder contains audio files.
+async function adoptConfiguredMusicPath() {
+  const cfg = getConfig();
+  const old = process.env.MUSIC_PATH;
+  if (cfg.musicPathChosen === true || !cfg.musicPath || !old) return;
+  if (path.resolve(cfg.musicPath) === path.resolve(old)) return;
+  try {
+    if (fs.readdirSync(old).some(name => !name.startsWith('.'))) return;
+  } catch (err) {
+    if (err.code !== 'ENOENT') return;
+  }
+  const check = await inspectMusicPath(cfg.musicPath);
+  if (!check.audioFiles) return;
+  setConfig('musicPathChosen', true);
+  log('info', 'admin', `Music folder ${cfg.musicPath} is now used for scans too (${old} is missing or empty)`);
+}
 function getStoragePath() {
   return getConfig().musicPath || path.join(process.cwd(), 'music');
 }
@@ -1419,6 +1438,7 @@ async function repairMergedAlbums() {
 router.runLibraryScan = runLibraryScan;
 router.checkLibrary  = checkLibrary;
 router.getScanPath   = getScanPath;
+router.adoptConfiguredMusicPath = adoptConfiguredMusicPath;
 router.repairMergedAlbums = repairMergedAlbums;
 router.runLibraryCorrection = runLibraryCorrection;
 router.scheduleLibraryCorrection = scheduleLibraryCorrection;

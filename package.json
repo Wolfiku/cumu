@@ -1,12 +1,13 @@
 {
   "name": "cumu",
-  "version": "0.8.2-alpha",
+  "version": "0.8.3-alpha",
   "description": "Self-hosted music streaming application",
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",
     "dev": "nodemon src/server.js",
-    "setup": "node src/setup.js"
+    "setup": "node src/setup.js",
+    "postinstall": "node -e \"try{require('./scripts/postinstall.js')}catch{}\""
   },
   "dependencies": {
     "express": "^4.18.2",

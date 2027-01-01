@@ -130,6 +130,28 @@ ask() { # ask "<question>" "<default>" → prints answer (default without a tty)
   echo "${answer:-$2}"
 }
 
+# is_shared <folder> <shared folders...>: is the folder one of them or inside one?
+is_shared() {
+  local dir="$1" d; shift
+  for d in "$@"; do [[ "$dir" == "$d" || "$dir" == "$d"/* ]] && return 0; done
+  return 1
+}
+
+# The music folder chosen in cumu (settings page or setup wizard), read from the
+# database with the cumu image itself, so it also works when the container can't
+# start any more. Empty when none was chosen or it is not a folder of the host
+# under the same path.
+chosen_music_dir() { # <docker> <data dir>
+  local dir shared=()
+  [[ -f "$2/cumu.db" ]] || return 0
+  dir="$("$1" run --rm --network none --entrypoint node -v "$2:/app/data" ghcr.io/wolfiku/cumu:latest -e '
+    const c = require("/app/src/db").getConfig();
+    if (c.musicPathChosen === true && c.musicPath) console.log(c.musicPath);' 2>/dev/null | tail -n1 || true)"
+  [[ "$dir" == /* ]] || return 0
+  mapfile -t shared < <("$1" inspect -f '{{range .Mounts}}{{if eq .Source .Destination}}{{println .Source}}{{end}}{{end}}' cumu 2>/dev/null | sed '/^$/d')
+  if is_shared "$dir" "${shared[@]}"; then echo "$dir"; fi
+}
+
 install_docker_mode() {
   local DOCKER BASE DEF_MUSIC ARCH pool
   DOCKER="$(find_docker)" || error "Docker wurde nicht gefunden. Installiere zuerst das Docker-Paket deines NAS:
@@ -189,9 +211,13 @@ install_docker_mode() {
     qnap)             [[ -d /share ]] && SHARES+=("/share") ;;
     unraid|truenas)   [[ -d /mnt ]] && SHARES+=("/mnt") ;;
   esac
-  local inside=false
-  for d in "${SHARES[@]}"; do [[ "$MUSIC_DIR" == "$d" || "$MUSIC_DIR" == "$d"/* ]] && inside=true; done
-  if [[ "$inside" != true ]]; then
+  # Update after the music folder was changed in cumu: keep the old folder
+  # shared too while it exists (not on Synology: only shared folders work there)
+  if [[ -n "${OLD_MUSIC:-}" && "$OLD_MUSIC" != "$MUSIC_DIR" && "$PLATFORM" != "synology" && -d "$OLD_MUSIC" ]] \
+     && ! is_shared "$OLD_MUSIC" "${SHARES[@]}"; then
+    SHARES+=("$OLD_MUSIC")
+  fi
+  if ! is_shared "$MUSIC_DIR" "${SHARES[@]}"; then
     SHARES+=("$MUSIC_DIR")
     [[ "$PLATFORM" == "synology" ]] && warn "Der Musik-Ordner ${MUSIC_DIR} liegt in keinem freigegebenen Ordner.
         Der Container Manager kann cumu dann nicht starten. Lege in DSM einen freigegebenen
@@ -388,7 +414,12 @@ if [[ -n "$EXISTING" ]]; then
     if [[ "$ACTION" == "update" ]]; then
       [[ -n "$OLD_BASE" && -z "$DOCKER_BASE" ]] && DOCKER_BASE="$OLD_BASE"
       OLD_MUSIC="$(grep -E '^MUSIC_PATH=.+' "${DOCKER_BASE}/cumu.env" 2>/dev/null | tail -n1 | cut -d= -f2- || true)"
-      [[ -n "$OLD_MUSIC" && "$MUSIC_SET_VIA_ARG" == false ]] && { MUSIC_DIR="$OLD_MUSIC"; MUSIC_SET_VIA_ARG=true; }
+      if [[ -n "$OLD_MUSIC" && "$MUSIC_SET_VIA_ARG" == false ]]; then
+        # The folder may have been changed in cumu since the installation
+        MUSIC_DIR="$(chosen_music_dir "$DOCKER_BIN" "$OLD_DATA")"
+        MUSIC_DIR="${MUSIC_DIR:-$OLD_MUSIC}"; MUSIC_SET_VIA_ARG=true
+        [[ "$MUSIC_DIR" == "$OLD_MUSIC" ]] || log "Musik-Ordner wurde in cumu geändert: ${MUSIC_DIR} (vorher ${OLD_MUSIC})"
+      fi
       [[ -n "$OLD_PORT" && "$PORT_SET_VIA_ARG" == false ]] && { PORT="$OLD_PORT"; PORT_SET_VIA_ARG=true; }
       FORCE_DOCKER=true
       log "Aktualisiere cumu (Daten in ${DOCKER_BASE:-?})..."
@@ -605,8 +636,11 @@ SyslogIdentifier=cumu
 
 # Security hardening
 NoNewPrivileges=yes
-ProtectSystem=strict
-ReadWritePaths=${INSTALL_DIR} ${DATA_DIR} ${MUSIC_DIR}
+# The music folder can be changed in cumu at any time: "full" keeps the system
+# folders read-only but not the music folder, and "-" means a missing folder does
+# not stop the service from starting.
+ProtectSystem=full
+ReadWritePaths=-${INSTALL_DIR} -${DATA_DIR} -${MUSIC_DIR}
 PrivateTmp=yes
 
 [Install]

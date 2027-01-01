@@ -26,6 +26,11 @@ curl -fsSL https://raw.githubusercontent.com/Wolfiku/cumu/main/scripts/install.s
 - **View Logs**: `journalctl -u cumu -f`
 - **Update Manually**: `cumu-update` (installs the latest [release](https://github.com/Wolfiku/cumu/releases) when it is newer than the installed version)
 
+### Changing the Music Folder:
+Change it in the admin settings; it applies immediately and survives restarts. The `cumu` user needs read access (and write access for uploads and deleting) to the new folder.
+
+If cumu no longer starts after the old folder was deleted (`status=226/NAMESPACE` in `systemctl status cumu`, versions up to 0.8.2), run `cumu-update`, or wait for the daily auto-update: it repairs the service and keeps all data.
+
 ---
 
 ## 🐳 2. Docker Compose (Container Deployment)
@@ -98,6 +103,8 @@ curl -fsSL https://raw.githubusercontent.com/Wolfiku/cumu/main/scripts/install.s
 ```
 
 The installer detects the NAS, suggests suitable data and music folders, and starts cumu plus Watchtower as containers. It prints the URL and the admin login code at the end; the code is stored in `<data folder>/cumu.env`. It also writes a `docker-compose.yml` into the data folder, so after a reboot or crash you can bring cumu back with `docker compose up -d` in that folder (or open it as a project in your NAS's container UI). On other systems you can force this mode with `--docker`; set the folders with `--data-dir` and `--music-path`.
+
+**Changing the music folder.** Change it in cumu's admin settings. Docker shares folders with the container when it is created, so if you later delete a folder that was shared, the container may refuse to start (Synology: "Bind mount failed"). Run the installer again and choose "Aktualisieren": it takes over the folder set in cumu, shares the folders that exist now, and keeps database, users and settings.
 
 **Option B — container UI.** Paste [`docker-compose.nas.yml`](docker-compose.nas.yml) into your NAS's compose/project dialog. Its header lists the matching folder paths for each NAS.
 

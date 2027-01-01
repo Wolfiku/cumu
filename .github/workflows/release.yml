@@ -224,7 +224,6 @@ jobs:
             chown cumu:cumu "$ENV_FILE"
             chmod 600 "$ENV_FILE"
           fi
-          cp /opt/cumu/packaging/cumu.service /etc/systemd/system/cumu.service
           cp /opt/cumu/scripts/update.sh /usr/local/bin/cumu-update
           chmod +x /usr/local/bin/cumu-update
           systemctl daemon-reload
@@ -246,27 +245,7 @@ jobs:
           chmod 755 "${PKG}/DEBIAN/prerm"
 
           # systemd service file for packaging
-          cat > "${PKG}/etc/systemd/system/cumu.service" << 'SVC'
-          [Unit]
-          Description=cumu music streaming server
-          After=network.target
-
-          [Service]
-          Type=simple
-          User=cumu
-          WorkingDirectory=/opt/cumu
-          EnvironmentFile=/opt/cumu/.env
-          ExecStart=/usr/bin/node src/server.js
-          Restart=on-failure
-          RestartSec=5
-          NoNewPrivileges=yes
-          ProtectSystem=strict
-          ReadWritePaths=/opt/cumu /var/lib/cumu
-          PrivateTmp=yes
-
-          [Install]
-          WantedBy=multi-user.target
-          SVC
+          cp packaging/cumu.service "${PKG}/etc/systemd/system/cumu.service"
 
           # update script symlink
           cp scripts/update.sh "${PKG}/usr/local/bin/cumu-update"

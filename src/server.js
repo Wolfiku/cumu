@@ -171,7 +171,9 @@ async function checkAutoSetup() {
   }
 }
 
-function startBackgroundScanner() {
+async function startBackgroundScanner() {
+  try { await adminRoutes.adoptConfiguredMusicPath(); }
+  catch (err) { console.error('[cumu] Music folder check error:', err.message); }
   const musicPath = adminRoutes.getScanPath();
   if (!fs.existsSync(musicPath)) {
     try { fs.mkdirSync(musicPath, { recursive: true }); } catch {}
